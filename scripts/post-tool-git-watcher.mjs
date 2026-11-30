@@ -83,6 +83,9 @@ function spawnMergeHandler(prNumber, session) {
       sessionId: session.sessionId,
       gitRoot: session.gitRoot,
       sprintDatabases: session.sprintDatabases || null,
+      // The handler runs in session.gitRoot; pass the directory this hook read its
+      // config from so both sides evaluate notion.taskWorkflow from the same config.
+      configCwd: process.cwd(),
     };
     writeFileSync(payloadFile, JSON.stringify(payload, null, 2), 'utf-8');
 

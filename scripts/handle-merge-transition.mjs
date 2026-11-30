@@ -25,11 +25,13 @@ try {
   const { markTaskComplete, resolveTaskForPr } = await import('./lib/status-transitions.mjs');
   const { loadConfig, isTaskWorkflowEnabled } = await import('./lib/config.mjs');
 
-  const config = loadConfig();
+  // Read config from the directory the watcher evaluated (payload.configCwd), not
+  // this process's cwd (session.gitRoot), so a project-level .codepresso.json that
+  // enabled the workflow is not silently ignored here.
+  const config = loadConfig(payload.configCwd || process.cwd());
   // Second guard: never write to Notion unless the task workflow is opted in.
   if (!isTaskWorkflowEnabled(config)) {
-    // Config here is read from the handler's cwd (session.gitRoot), which can differ
-    // from where the watcher read it; log so a skipped transition is not silent.
+    // Logged (when debug is on) so a skipped transition can be traced.
     const { createLogger } = await import('./lib/logger.mjs');
     createLogger('merge-handler').info(`Skipped PR #${payload.prNumber}: notion.taskWorkflow.enabled is not true (cwd ${process.cwd()})`);
     cleanup(payloadPath);

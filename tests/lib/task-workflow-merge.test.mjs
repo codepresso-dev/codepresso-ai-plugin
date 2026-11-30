@@ -10,7 +10,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -40,9 +40,9 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
 });
 
-function run(script, args, stdin) {
+function run(script, args, stdin, cwd = dir) {
   return spawnSync('node', ['--import', pathToFileURL(preload).href, script, ...args], {
-    cwd: dir,
+    cwd,
     input: stdin === undefined ? '' : JSON.stringify(stdin),
     encoding: 'utf-8',
     timeout: 10000,
@@ -112,6 +112,10 @@ describe('handle-merge-transition.mjs — second guard', () => {
   it('never calls Notion when the task workflow is off, even with a selected task', () => {
     writeConfig(false);
     writeSelectedTask();
+    // debug on, so the deliberate skip is logged: a crash also exits 0 and cleans up
+    // (the handler swallows errors), so the log line is what proves the guard fired.
+    mkdirSync(join(dir, '.codepresso'), { recursive: true });
+    writeFileSync(join(dir, '.codepresso', 'config.json'), JSON.stringify({ debug: true }));
     const payload = writePayload();
 
     const r = run(MERGE_HANDLER, [payload]);
@@ -119,6 +123,26 @@ describe('handle-merge-transition.mjs — second guard', () => {
     assert.strictEqual(r.status, 0);
     assert.strictEqual(existsSync(fetchLog), false, 'Notion was called while the task workflow is off');
     assert.strictEqual(existsSync(payload), false, 'payload file should be cleaned up');
+    const logDir = join(dir, '.codepresso', 'logs');
+    const logs = existsSync(logDir) ? readdirSync(logDir).map(f => readFileSync(join(logDir, f), 'utf-8')).join('') : '';
+    assert.match(logs, /Skipped PR #12: notion\.taskWorkflow\.enabled is not true/);
+  });
+
+  it('reads config from payload.configCwd, not the handler cwd (session.gitRoot)', (t) => {
+    // Workflow enabled only in the project config where the watcher ran (`dir`);
+    // the handler runs in gitRoot, which has no config but holds the selected task.
+    writeConfig(true);
+    const gitRoot = mkdtempSync(join(tmpdir(), 'codepresso-gitroot-'));
+    t.after(() => rmSync(gitRoot, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
+    mkdirSync(join(gitRoot, '.codepresso', 'state'), { recursive: true });
+    writeFileSync(join(gitRoot, '.codepresso', 'state', 'codepresso-selected-task.json'),
+      JSON.stringify({ id: 'page-1', title: 'Fix auth', uniqueId: 'TSK-100' }));
+    const payload = join(gitRoot, '.codepresso', 'state', 'codepresso-merge-12.json');
+    writeFileSync(payload, JSON.stringify({ prNumber: 12, branch: 'feature/x', configCwd: dir }));
+
+    run(MERGE_HANDLER, [payload], undefined, gitRoot);
+
+    assert.ok(existsSync(fetchLog), 'transition skipped: handler ignored the config the watcher evaluated');
   });
 
   it('calls Notion when the task workflow is enabled (proves the stub observes calls)', () => {
