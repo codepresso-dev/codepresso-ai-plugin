@@ -33,11 +33,13 @@ codepresso-plugin/
 │   │   ├── aws-session.mjs        # AWS MFA session: paths/expiry/cache/parse/redact/detection (pure, tested)
 │   │   ├── aws-ini.mjs            # Safe ~/.aws INI section rename/upsert (pure, tested)
 │   │   ├── aws-cred-install.mjs   # Copies credential_process entry to ~/.codepresso/bin + repoints stale ~/.aws/config (tested)
-│   │   └── candidate-session.mjs  # KST parsing, session end-cause verdicts, log classification, Google Chat report (pure, tested)
+│   │   ├── candidate-session.mjs  # KST parsing, session end-cause verdicts, log classification, Google Chat report (pure, tested)
+│   │   └── candidate-submissions.mjs # Identity checks, opt content-schema name, time-window filter, submission chat reports (pure, tested)
 │   ├── aidlc-cli.mjs              # CLI: detect/scan/score/plan/apply-static (JSON output)
 │   ├── aws-cli.mjs                # CLI: status/detect-mfa/refresh/setup (JSON output)
 │   ├── aws-cred-process.mjs       # credential_process entry: emits cached MFA session or exits 1
 │   ├── candidate-session-cli.mjs  # CLI: investigate a live candidate's session (RDS Data API + CloudWatch, JSON or chat output)
+│   ├── candidate-submissions-cli.mjs # CLI: final/history/code — a live candidate's submissions, runs, auto-saves (RDS Data API + SSM + S3)
 │   ├── session-start.mjs          # SessionStart hook: detect branch/PR, fetch Notion tasks, daily greeting
 │   ├── daily-chat-greeting.mjs    # Detached: weekday morning Google Chat greeting
 │   ├── daily-chat-summary.mjs     # Evening summary script (manual or scheduled)
@@ -59,7 +61,8 @@ codepresso-plugin/
 │   ├── aidlc-init/SKILL.md        # AIDLC scaffolder full pipeline (detect → scan → interview → preview → apply → re-score)
 │   ├── aidlc-doctor/SKILL.md      # AIDLC diagnose-only (score + gap report, no writes)
 │   ├── aws-login/SKILL.md         # Refresh short-lived AWS MFA session (credential_process bridge)
-│   └── candidate-session/SKILL.md # Why did a live candidate's assessment end when it did? (read-only DB + logs → chat report)
+│   ├── candidate-session/SKILL.md # Why did a live candidate's assessment end when it did? (read-only DB + logs → chat report)
+│   └── candidate-submissions/SKILL.md # What did a live candidate submit, run and auto-save? (read-only DB + S3 → chat report / code file)
 ├── tests/lib/                     # Unit tests (node:test + node:assert)
 ├── mcp/
 │   └── notion-server.mjs          # MCP server exposing Notion API tools
@@ -159,7 +162,16 @@ Handles the recurring live inbound "응시자 시험이 N분 만에 끝났다". 
 - **Logs:** `filter-log-events` on `/aws/ecs/main-backend-opt` from `started_at − 15m` to `ended_at + 5m`. Matches the user UUID (MDC) plus numeric-id lines, because Quartz worker lines carry an empty MDC uid.
 - **Verdict** (`analyzeSession`, 60s tolerance): effective deadline = min(`started_at` + `duration` + extensions, window close). `WINDOW_CLOSE` / `TIME_LIMIT` / `EARLY_SUBMIT` / `ENDED_AFTER_DEADLINE` / `NOT_COMPLETED`. The completion line's thread tells who submitted: `http-nio-*` = browser, `schedulerFactoryBean_Worker-*` = Quartz job.
 - **Timezone:** backend/main stores KST `timestamp without time zone`; `parseKst` converts to epoch ms.
-- **Limits:** `readonly_viewer` has no SELECT on history, user-action, or extension-log tables. Live opt only.
+- **Limits:** `readonly_viewer` has no SELECT on `user_map_custom_assessment_history`, user-action, or extension-log tables. Live opt only.
+
+### 15. Candidate Submissions (`candidate-submissions`)
+
+Handles the live inbound "응시자 X의 제출 내역 / 최종 제출 여부 / 초기화 전 백업본". `scripts/candidate-submissions-cli.mjs final|history|code`, candidate given by any of `--email` / `--user-id` / `--uuid` (all given identifiers must resolve to one user, else `IDENTITY_MISMATCH`):
+
+- **DB:** same RDS Data API connection as `candidate-session` (`readonly_viewer`). Sources: `test_template_submission` (제출; grading status and scores are left out on purpose), `submission_code_history` (실행 — written on RUN only, despite the name), `coderun_history_partitioned` (`payload` JSON `input` = code), `saved_user_code` (auto-save, one row per task, overwritten). SELECT on the last three was granted to `readonly_viewer` on 2026-12-04.
+- **Content schema:** task ↔ `task_map_test_template` lives in `cp_codepresso_<db-version>` on opt (backend/main `HibernateConfig` rewrites `cp_codepresso` at runtime). The version is read from SSM `/online-platform-global/properties_opt/db-version` on every run — usually the newest dated schema, but not always. The value is regex-checked before it is spliced into SQL; `--schema` overrides it.
+- **S3:** `codepresso-global-user-multi-file/opt/custom_assessment/{assessmentId}/{uuid}/{taskId}/{run_code|save|submit_answer}/`. CODE writes `submit_answer/main.*`; MULTI_FILE_CODE writes the whole tree to all three; EMBED labs incl. opencode write `run_code/` (workspace at start) and `submit_answer/` (workspace at submit). Labs also have `opt/backup/{uuid}/{assessmentId}/{taskId}/{taskId}/`, the workspace the file-server backs up about every 5 minutes (folder `backup`); its siblings `.opencode-data/` and `.ide-state/` are never read. Only the current files are listed (`list-objects-v2`, `summarizeS3`): support asked for the present state, not the version history, although the bucket is versioned. Downloaded paths are checked for `..`/absolute segments, folder-marker keys are skipped, and each download goes to a new timestamped folder (an explicit `--out` must be empty) so deleted files never linger from an earlier run.
+- **Code privacy:** `code` checks the row belongs to the user, writes it to a file (mode 600, default under the OS temp dir) and prints only path, line count and sha256. Line counts use `array_length(string_to_array(code, E'\n'), 1)`, the same formula support staff use in ad-hoc SQL.
 
 ### AIDLC Scaffolder (`aidlc-init` / `aidlc-doctor`)
 
@@ -389,7 +401,7 @@ echo '{"toolInput":{"command":"git commit -m \"test\""},"toolOutput":"[main abc1
 |-----------|----------|----------|
 | `gh` CLI | Yes | PR detection, comment posting |
 | Notion API key | No | Notion task sync features |
-| AWS CLI | No | Deploy features (ECS, CodePipeline), MFA session, `candidate-session` (RDS Data API + CloudWatch Logs) |
+| AWS CLI | No | Deploy features (ECS, CodePipeline), MFA session, `candidate-session` (RDS Data API + CloudWatch Logs), `candidate-submissions` (RDS Data API + SSM + S3) |
 | `gws` CLI | No | Daily Google Chat bookends |
 | `claude` CLI | No | Morning motivational phrase and evening Haiku summary |
 
