@@ -106,11 +106,3 @@ export function shouldPromptMfa(output, { cacheValid }) {
   if (cacheValid) return false;
   return MFA_SIGNATURES.test(String(output || ''));
 }
-
-// Intentionally broader than MFA_SIGNATURES (includes bare AccessDenied): the MCP
-// caller gates this with an explicit cache-validity check, so a real authz denial
-// won't trigger a refresh prompt when a valid session already exists.
-export function isMfaCredentialError(error) {
-  const text = `${(error && error.name) || ''} ${(error && error.message) || ''}`;
-  return /CredentialsProviderError|ExpiredToken|ExpiredTokenException|TokenRefreshRequired|InvalidClientTokenId|UnrecognizedClient|with an explicit deny|AccessDenied/i.test(text);
-}

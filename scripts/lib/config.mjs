@@ -51,12 +51,6 @@ const DEFAULT_CONFIG = {
     includeTaskDetails: true,
     customSections: [],
   },
-  cloudDev: {
-    enabled: true,
-    region: 'ap-northeast-2',
-    tagKey: 'Email',
-    purposeTag: 'cloud-dev-env',
-  },
   googleChat: {
     enabled: false,
     dailyGreeting: true,
@@ -254,7 +248,7 @@ export function isExcluded(prompt, patterns) {
 export function validateConfig(config) {
   const warnings = [];
 
-  const KNOWN_KEYS = ['github', 'notion', 'deploy', 'epicDocs', 'cloudDev', 'googleChat', 'inbox', 'wiki', 'aws', 'excludePatterns', 'debug'];
+  const KNOWN_KEYS = ['github', 'notion', 'deploy', 'epicDocs', 'googleChat', 'inbox', 'wiki', 'aws', 'excludePatterns', 'debug'];
   for (const key of Object.keys(config)) {
     if (!KNOWN_KEYS.includes(key)) {
       warnings.push(`Unknown config key: "${key}"`);

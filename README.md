@@ -167,7 +167,6 @@ codex plugin add codepresso@personal
 /codepresso:sprint-dashboard
 /codepresso:sprint-retro
 /codepresso:llm-wiki
-/codepresso:cloud-dev
 /codepresso:deploy
 ```
 

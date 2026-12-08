@@ -91,7 +91,7 @@ See `docs/plugin-auto-update.md` for a cron example and Claude Code auto-update 
 Open a new Codex thread after installing so Codex loads the plugin's skills, commands, and MCP
 servers. Slash commands include `/codepresso:setup`, `/codepresso:status`,
 `/codepresso:notion-sync`, `/codepresso:sprint-dashboard`, `/codepresso:sprint-retro`,
-`/codepresso:llm-wiki`, `/codepresso:cloud-dev`, and `/codepresso:deploy`.
+`/codepresso:llm-wiki`, and `/codepresso:deploy`.
 
 Choose one of the three methods below to install Codepresso:
 

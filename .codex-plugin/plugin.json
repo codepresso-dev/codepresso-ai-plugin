@@ -19,14 +19,13 @@
   "interface": {
     "displayName": "Codepresso",
     "shortDescription": "Team workflow helpers for Codepresso.",
-    "longDescription": "Adds Codepresso team workflow skills, Notion sync, sprint workflows, PR activity tracking, cloud dev helpers, Figma scaffolding, and personal LLM Wiki workflows.",
+    "longDescription": "Adds Codepresso team workflow skills, Notion sync, sprint workflows, PR activity tracking, Figma scaffolding, and personal LLM Wiki workflows.",
     "developerName": "Code Presso",
     "category": "Productivity",
     "capabilities": [
       "Notion sync",
       "Sprint workflow",
       "PR activity tracking",
-      "Cloud dev helpers",
       "Figma scaffolding",
       "LLM Wiki"
     ],
