@@ -7,10 +7,6 @@
     "codepresso-notion": {
       "command": "node",
       "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/notion-server.mjs"]
-    },
-    "cloud-dev": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/cloud-dev-server.mjs"]
     }
   }
 }

@@ -1,6 +1,6 @@
 ---
 name: aws-login
-description: Refresh the short-lived AWS MFA session for the Codepresso plugin. Use when an AWS call (cloud-dev MCP, `aws` CLI, or another AWS MCP) is blocked with MFA_REQUIRED / explicit-deny / ExpiredToken, or when the user asks to "aws login" / "refresh aws session" / "MFA 세션 갱신".
+description: Refresh the short-lived AWS MFA session for the Codepresso plugin. Use when an AWS call (`aws` CLI or an AWS MCP) is blocked with explicit-deny / ExpiredToken / CredentialsProviderError, or when the user asks to "aws login" / "refresh aws session" / "MFA 세션 갱신".
 ---
 
 # aws-login
@@ -8,7 +8,7 @@ description: Refresh the short-lived AWS MFA session for the Codepresso plugin. 
 Mint a 4-hour MFA-backed AWS session and cache it so every AWS channel works.
 
 ## When to invoke
-- A tool returned `MFA_REQUIRED`, or a `aws` command failed with `explicit deny` / `ExpiredToken` / `CredentialsProviderError`.
+- An `aws` command or AWS MCP tool failed with `explicit deny` / `ExpiredToken` / `CredentialsProviderError`.
 - The user explicitly asks to refresh / log in.
 
 ## Procedure

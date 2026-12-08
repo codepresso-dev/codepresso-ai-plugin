@@ -142,15 +142,13 @@ Tasks arriving via Gmail or Google Chat are surfaced by a markdown skill (`skill
 
 ### 13. AWS MFA Session Helper (`aws-login`)
 
-When MFA enforcement is active on AWS IAM, every AWS channel (cloud-dev MCP, raw `aws` CLI, other AWS MCPs) needs a short-lived STS session token. A `credential_process` entry in `~/.aws/config [default]` serves a cached session file (`~/.codepresso/aws-session.json`), so all AWS tooling picks up the session automatically without per-tool changes.
+When MFA enforcement is active on AWS IAM, every AWS channel (raw `aws` CLI, AWS MCPs) needs a short-lived STS session token. A `credential_process` entry in `~/.aws/config [default]` serves a cached session file (`~/.codepresso/aws-session.json`), so all AWS tooling picks up the session automatically without per-tool changes.
 
 **Setup (one-time, `aws-cli setup`):** backs up `~/.aws/credentials` and `~/.aws/config`, relocates the `[default]` long-term key to `[codepresso-source]`, copies `aws-cred-process.mjs` and its imports to `~/.codepresso/bin/`, writes `credential_process = node "~/.codepresso/bin/aws-cred-process.mjs"` (absolute path) into `[default]`, auto-detects the virtual TOTP MFA serial via `aws iam list-mfa-devices --profile codepresso-source`, and flips `aws.enabled` in `~/.codepresso/config.json`.
 
 **Stable entry path:** plugin updates install into a new versioned cache dir and delete the old one, so `credential_process` must never point into the plugin cache. `repairCredProcess()` (run by the SessionStart hook and `aws-cli status` when `aws.enabled`) refreshes the `~/.codepresso/bin` copy and repoints a `[default]` `credential_process` that still references some other `aws-cred-process.mjs` path (backup: `~/.aws/config.codepresso-repair.bak`, so setup's pre-codepresso `.codepresso.bak` stays intact). Foreign `credential_process` values are left alone.
 
-**Reactive trigger:** Two detection points wake the `aws-login` skill without user remembering to do so:
-- **cloud-dev MCP** (`mcp/cloud-dev-server.mjs`): catch block checks `isMfaCredentialError(error)` and, when `aws.enabled` and cache is invalid, returns `MFA_REQUIRED: … Run /codepresso:aws-login`.
-- **PostToolUse:Bash hook** (`scripts/post-tool-git-watcher.mjs`): when the bash command matches `/aws /` and output matches `MFA_SIGNATURES`, injects an `additionalContext` prompt before the PR/session gate.
+**Reactive trigger:** the **PostToolUse:Bash hook** (`scripts/post-tool-git-watcher.mjs`) wakes the `aws-login` skill without the user remembering to do so: when the bash command matches `/aws /` and output matches `MFA_SIGNATURES`, it injects an `additionalContext` prompt before the PR/session gate.
 
 **Session lifecycle:** 4-hour TTL (`sessionTtlSeconds: 14400`), 60-second expiry skew in `isSessionValid`. Cache written atomically with `chmod 600`. Secret values never appear on stdout; the `redact()` helper masks them in logs.
 

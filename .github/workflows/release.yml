@@ -34,7 +34,6 @@ jobs:
           sed -i "s/\"version\": \"$CURRENT\"/\"version\": \"$NEW\"/" .claude-plugin/plugin.json
           sed -i "s/\"version\": \"$CURRENT\"/\"version\": \"$NEW\"/" .claude-plugin/marketplace.json
           sed -i "s/version: '$CURRENT'/version: '$NEW'/" mcp/notion-server.mjs
-          sed -i "s/version: '$CURRENT'/version: '$NEW'/" mcp/cloud-dev-server.mjs
 
       - name: Generate changelog
         run: |
@@ -71,7 +70,6 @@ jobs:
             rules/ \
             skills/ \
             mcp/notion-server.mjs \
-            mcp/cloud-dev-server.mjs \
             .mcp.json \
             .claude-plugin/plugin.json \
             .claude-plugin/marketplace.json \
@@ -84,7 +82,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add package.json .claude-plugin/plugin.json .claude-plugin/marketplace.json mcp/notion-server.mjs mcp/cloud-dev-server.mjs
+          git add package.json .claude-plugin/plugin.json .claude-plugin/marketplace.json mcp/notion-server.mjs
           git commit -m "chore(release): v${{ steps.version.outputs.new }}"
           git tag "v${{ steps.version.outputs.new }}"
           git push origin master --tags
