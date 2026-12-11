@@ -14,6 +14,8 @@ import {
   buildHistoryChat,
   parseS3Key,
   summarizeS3,
+  isDependencyPath,
+  meetsMinLines,
 } from '../../scripts/lib/candidate-submissions.mjs';
 
 test('contentSchemaFromVersion builds the opt schema name from the SSM db-version value', () => {
@@ -166,10 +168,10 @@ test('summarizeS3 reports each folder as it is now, including empty ones', () =>
     { folder: 'backup', relPath: 'NOTE.md', at: at('12:21:24'), size: 1167 },
   ]);
   assert.deepStrictEqual(folders, [
-    { folder: 'submit_answer', files: 1, bytes: 4617, lastModified: at('11:52:05') },
-    { folder: 'save', files: 0, bytes: 0, lastModified: null },
-    { folder: 'run_code', files: 0, bytes: 0, lastModified: null },
-    { folder: 'backup', files: 2, bytes: 9417, lastModified: at('12:56:24') },
+    { folder: 'submit_answer', files: 1, bytes: 4617, lastModified: at('11:52:05'), excluded: 0 },
+    { folder: 'save', files: 0, bytes: 0, lastModified: null, excluded: 0 },
+    { folder: 'run_code', files: 0, bytes: 0, lastModified: null, excluded: 0 },
+    { folder: 'backup', files: 2, bytes: 9417, lastModified: at('12:56:24'), excluded: 0 },
   ]);
 });
 
@@ -201,4 +203,73 @@ test('buildHistoryChat leaves out line counts for lab tasks', () => {
   });
   assert.match(text, /10:34:44 제출 `325527`$/m);
   assert.doesNotMatch(text, /줄|정답|오답/);
+});
+
+test('parseBefore moves a bare time to the next day only when the session ran past midnight', () => {
+  const start = parseKst('2026-12-04 23:50:00');
+  const end = parseKst('2026-12-05 00:50:00');
+  assert.strictEqual(parseBefore('00:10', start, end), parseKst('2026-12-05 00:10:00'));
+  assert.strictEqual(parseBefore('23:55', start, end), parseKst('2026-12-04 23:55:00'));
+  assert.strictEqual(parseBefore('2026-12-04 00:10', start, end), parseKst('2026-12-04 00:10:00'));
+  const sameDayEnd = parseKst('2026-12-04 23:59:00');
+  assert.strictEqual(parseBefore('00:10', start, sameDayEnd), parseKst('2026-12-04 00:10:00'));
+});
+
+test('meetsMinLines never counts a version without a line count', () => {
+  assert.strictEqual(meetsMinLines({ lines: null }, 0), false);
+  assert.strictEqual(meetsMinLines({ lines: 0 }, 0), true);
+  assert.strictEqual(meetsMinLines({ lines: 128 }, 129), false);
+  assert.strictEqual(meetsMinLines({ lines: 129 }, 129), true);
+  assert.strictEqual(meetsMinLines({ lines: 500 }, undefined), false);
+});
+
+test('buildHistoryChat gives no line-threshold count or mark for lab tasks', () => {
+  const text = buildHistoryChat({
+    user: USER,
+    session: SESSION,
+    task: { taskId: 415415, type: 'EMBED' },
+    versions: mergeVersions({ submits: [{ id: 325527, created_at: '2026-12-04 10:34:44', lines: 300, chars: 10 }] }),
+    window: { beforeMs: null, minutes: 10 },
+    minLines: 129,
+  });
+  assert.match(text, /10:34:44 제출 `325527`$/m);
+  assert.doesNotMatch(text, /줄 이상|✅/);
+});
+
+test('buildHistoryChat count and marks agree when some versions have no line count', () => {
+  const text = buildHistoryChat({
+    user: USER,
+    session: SESSION,
+    task: { taskId: 415652, type: 'CODE' },
+    versions: mergeVersions({
+      runs: [{ id: 1, created_at: '2026-12-04 11:00:00', lines: null, chars: null }, { id: 2, created_at: '2026-12-04 11:01:00', lines: 3, chars: 9 }],
+    }),
+    window: { beforeMs: null, minutes: 10 },
+    minLines: 0,
+  });
+  assert.match(text, /0줄 이상: 1건/);
+  assert.strictEqual((text.match(/✅/g) || []).length, 1);
+  assert.match(text, /실행 `1` — -줄$/m);
+});
+
+test('isDependencyPath matches installed-dependency folders at any depth only', () => {
+  assert.ok(isDependencyPath('node_modules/a/index.js'));
+  assert.ok(isDependencyPath('app/.venv/lib/x.py'));
+  assert.ok(isDependencyPath('src/__pycache__/m.cpython-311.pyc'));
+  assert.ok(!isDependencyPath('src/node_modules_notes.md'));
+  assert.ok(!isDependencyPath('server.py'));
+});
+
+test('summarizeS3 leaves dependency files out and reports how many', () => {
+  const [, , , backup] = summarizeS3([
+    { folder: 'backup', relPath: 'server.py', at: at('12:56:24'), size: 100 },
+    { folder: 'backup', relPath: 'node_modules/a/index.js', at: at('12:57:00'), size: 5000 },
+    { folder: 'backup', relPath: '.venv/lib/b.py', at: at('12:57:00'), size: 5000 },
+  ]);
+  assert.deepStrictEqual(backup, { folder: 'backup', files: 1, bytes: 100, lastModified: at('12:56:24'), excluded: 2 });
+  const text = buildHistoryChat({
+    user: USER, session: SESSION, task: { taskId: 415415, type: 'EMBED' }, versions: [],
+    window: { beforeMs: null, minutes: 10 }, s3: { folders: [backup] },
+  });
+  assert.match(text, /• 실습 작업 공간 백업: 파일 1개, 100바이트, 마지막 12:56:24 \(의존성 파일 2개 제외\)$/m);
 });

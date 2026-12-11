@@ -6,13 +6,13 @@
 //                                              [--min-lines N] [--no-coderun] [--format json|chat] [--schema <name>]
 //   node candidate-submissions-cli.mjs code    <who> --id <id> --source run|submit|saved|coderun [--out <file>]
 //   node candidate-submissions-cli.mjs code    <who> --source s3 --assessment <id> --task <id>
-//                                              [--folder submit_answer|save|run_code|backup] [--out <dir>]
+//                                              [--folder submit_answer|save|run_code|backup] [--all-files] [--out <dir>]
 //   <who> = any of --email <e> / --user-id <n> / --uuid <u>; when several are given they must name the same user.
 // Read-only: fixed, parameterized SELECTs via the RDS Data API as `readonly_viewer`, one SSM read, S3 listing of the current files and S3 downloads for `code --source s3`.
 // Candidate code is never printed: `code` writes it to a file and prints only its path and size.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize, isAbsolute } from 'node:path';
 import { MFA_SIGNATURES } from './lib/aws-session.mjs';
@@ -23,6 +23,7 @@ import {
   parseIdentity,
   resolveUser,
   parseBefore,
+  inWindow,
   mergeVersions,
   summarizeFinal,
   buildFinalChat,
@@ -30,6 +31,10 @@ import {
   parseS3Key,
   summarizeS3,
   S3_FOLDERS,
+  DEPENDENCY_DIRS,
+  isDependencyPath,
+  countsLines,
+  meetsMinLines,
 } from './lib/candidate-submissions.mjs';
 
 // Live (opt) — Seoul Aurora primary, same connection as candidate-session.
@@ -64,7 +69,9 @@ select umca.id as umca_id, umca.custom_assessment_id as assessment_id, umca.stat
        umca.started_at::text as started_at, umca.ended_at::text as ended_at, ca.title
 from main.user_map_custom_assessment umca
 join main.custom_assessment ca on ca.id = umca.custom_assessment_id
-where umca.user_id = :userId and umca.custom_assessment_id = :assessmentId`;
+where umca.user_id = :userId and umca.custom_assessment_id = :assessmentId
+order by umca.started_at desc nulls last, umca.created_at desc
+limit 1`;
 
 const tasksSql = (schema) => `
 with r as (select unnest(test_template_result_id) as rid from main.user_map_custom_assessment where id = :umcaId)
@@ -120,8 +127,12 @@ class AwsAuthError extends Error {}
 class UsageError extends Error {}
 
 function aws(args) {
+  return JSON.parse(awsRaw([...args, '--output', 'json']));
+}
+
+function awsRaw(args) {
   try {
-    return JSON.parse(execFileSync('aws', [...args, '--output', 'json'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }));
+    return execFileSync('aws', args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
   } catch (e) {
     const stderr = String(e.stderr || e.message || '');
     if (MFA_SIGNATURES.test(stderr) || /no valid AWS MFA session|ExpiredToken/i.test(stderr)) throw new AwsAuthError(stderr.trim());
@@ -235,6 +246,7 @@ function cmdFinal() {
   emit({ ok: true, user, session, contentSchema: { name: schema, source }, summary: summarizeFinal(tasks), tasks });
 }
 
+// SQL timestamp literal in KST (formatKst drops the year, so it cannot be used here).
 function kstText(epochMs) {
   return new Date(epochMs + 9 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 23);
 }
@@ -261,7 +273,8 @@ function s3Objects(user, assessmentId, taskId) {
       const parsed = folder ? { folder, relPath: o.Key.slice(prefix.length) } : parseS3Key(o.Key, prefix);
       // Keys ending in '/' are folder markers, not files.
       if (!parsed || !parsed.relPath || parsed.relPath.endsWith('/')) continue;
-      objects.push({ ...parsed, key: o.Key, at: Date.parse(o.LastModified), size: o.Size });
+      const base = folder ? prefix : `${prefix}${parsed.folder}/`;
+      objects.push({ ...parsed, key: o.Key, base, at: Date.parse(o.LastModified), size: o.Size });
     }
   }
   return objects;
@@ -283,7 +296,7 @@ function cmdHistory() {
   let beforeMs = null;
   if (arg('--before') !== undefined) {
     try {
-      beforeMs = parseBefore(arg('--before'), session.startedAt ?? Date.now());
+      beforeMs = parseBefore(arg('--before'), session.startedAt ?? Date.now(), session.endedAt ?? Date.now());
     } catch (e) {
       throw new UsageError(e.message);
     }
@@ -313,6 +326,7 @@ function cmdHistory() {
   const versions = mergeVersions({ runs, submits, coderuns, saved });
   const s3 = { folders: summarizeS3(s3Objects(user, assessmentId, taskId)) };
   const task = { taskId, type: tasks[0].type };
+  const linesCount = countsLines(task.type);
 
   if (arg('--format') === 'chat') {
     console.log(buildHistoryChat({ envLabel: ENV.label, user, session, task, versions, window, minLines, s3 }));
@@ -329,8 +343,8 @@ function cmdHistory() {
     coderunError,
     versions: versions.map((v) => ({
       ...v,
-      inWindow: beforeMs == null ? null : v.at <= beforeMs && v.at >= beforeMs - minutes * 60000,
-      meetsMinLines: minLines == null ? null : v.lines != null && v.lines >= minLines,
+      inWindow: beforeMs == null ? null : inWindow(v.at, window),
+      meetsMinLines: minLines == null || !linesCount ? null : meetsMinLines(v, minLines),
     })),
     s3,
   });
@@ -344,24 +358,38 @@ function cmdCodeS3() {
   if (!S3_FOLDERS.includes(folder)) throw new UsageError(`--folder must be one of ${S3_FOLDERS.join(', ')}`);
   const user = lookupUser();
   lookupSession(user, assessmentId);
-  const files = s3Objects(user, assessmentId, taskId).filter((o) => o.folder === folder);
+  const allFiles = process.argv.includes('--all-files');
+  const listed = s3Objects(user, assessmentId, taskId).filter((o) => o.folder === folder);
+  // Checked before anything is written: every key under the prefix, not only the ones downloaded.
+  for (const o of listed) {
+    const rel = normalize(o.relPath);
+    if (isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(`refusing unsafe S3 path: ${o.relPath}`);
+  }
+  const files = allFiles ? listed : listed.filter((o) => !isDependencyPath(o.relPath));
+  const excluded = listed.length - files.length;
   if (files.length === 0) {
-    emit({ ok: false, error: 'S3_NOT_FOUND', user, assessmentId, taskId, folder, message: 'no files in that folder' });
+    emit({ ok: false, error: 'S3_NOT_FOUND', user, assessmentId, taskId, folder, excluded, message: 'no files in that folder' });
     process.exit(1);
   }
   // A fresh folder per run, so files the candidate has since deleted cannot linger from an earlier download.
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '');
+  const stamp = new Date().toISOString().replace(/[-:.]/g, '').replace('Z', '');
   const outDir = arg('--out') || join(tmpdir(), 'codepresso-candidate-code', `${user.id}-s3-${taskId}-${folder}-${stamp}`);
-  if (existsSync(outDir) && readdirSync(outDir).length > 0) throw new UsageError(`--out folder is not empty: ${outDir}`);
-  for (const o of files) {
-    const rel = normalize(o.relPath);
-    if (isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(`refusing unsafe S3 path: ${o.relPath}`);
-    const target = join(outDir, rel);
-    mkdirSync(dirname(target), { recursive: true });
-    aws(['s3api', 'get-object', '--bucket', ENV.submitBucket, '--key', o.key, target]);
+  if (existsSync(outDir) && (!statSync(outDir).isDirectory() || readdirSync(outDir).length > 0)) {
+    throw new UsageError(`--out must be an empty or new folder: ${outDir}`);
+  }
+  // Owner-only: candidate code must not be readable by other users of a shared /tmp.
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  // One `aws s3 sync` for the whole folder; a lab backup can hold thousands of files.
+  const excludes = allFiles ? [] : DEPENDENCY_DIRS.flatMap((d) => ['--exclude', `${d}/*`, '--exclude', `*/${d}/*`]);
+  try {
+    awsRaw(['s3', 'sync', `s3://${ENV.submitBucket}/${files[0].base}`, outDir, '--only-show-errors', ...excludes]);
+  } catch (e) {
+    if (e instanceof AwsAuthError) throw e;
+    emit({ ok: false, error: 'S3_DOWNLOAD_FAILED', dir: outDir, message: String(e.message).slice(0, 1000) });
+    process.exit(1);
   }
   emit({
-    ok: true, user, assessmentId, taskId, source: 's3', folder, dir: outDir, fileCount: files.length,
+    ok: true, user, assessmentId, taskId, source: 's3', folder, dir: outDir, fileCount: files.length, excludedDependencyFiles: excluded,
     files: files.map((o) => ({ path: o.relPath, size: o.size, uploadedAt: o.at })),
   });
 }
@@ -379,7 +407,7 @@ function cmdCode() {
   }
   const code = row.code ?? '';
   const out = arg('--out') || join(tmpdir(), 'codepresso-candidate-code', `${user.id}-${source}-${id}.txt`);
-  mkdirSync(dirname(out), { recursive: true });
+  mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
   writeFileSync(out, code, { encoding: 'utf-8', mode: 0o600 });
   emit({
     ok: true,

@@ -48,9 +48,10 @@ Answer inbound like "1교시 최종 제출 내역 확인해 주세요", "초기�
    ```
    - `--before` is KST, on the session's start date unless a full `YYYY-MM-DD HH:MM` is given. When the inquiry says "N분 전에 들어온 문의", compute the inquiry time from the current time first and say which time you used.
    - Each line shows the source: 실행 (`submission_code_history`), 실행 요청 (`coderun_history_partitioned`), 제출 (`test_template_submission`; grading result and score are left out), 자동 저장 (`saved_user_code`).
-   - `coderunError` in JSON means the coderun payload could not be parsed; the other sources are still complete.
-   - Line counts appear only for single-file code tasks. For multi-file and lab (EMBED, opencode) tasks the answer is the S3 file tree.
-   - *S3 현재 상태* shows, per folder (제출 / 저장 / 실행·시작 파일 / 실습 작업 공간 백업), the current file count, total bytes and the newest upload time. It is the present state only, not a history.
+   - `coderunError` in JSON means the coderun lookup failed (statement timeout included; AWS auth errors stop the command instead). The other sources are still complete; rerun with `--no-coderun` if it keeps failing.
+   - Line counts, the `N줄 이상` count and ✅ appear only for single-file code tasks. For multi-file and lab (EMBED, opencode) tasks the answer is the S3 file tree.
+   - A bare `--before HH:MM` earlier than the session start means the next day only when the session ran past midnight.
+   - *S3 현재 상태* shows, per folder (제출 / 저장 / 실행·시작 파일 / 실습 작업 공간 백업), the current file count, total bytes and the newest upload time. It is the present state only, not a history. Installed dependencies (`node_modules`, `.venv`, `__pycache__`) are left out and only counted as 의존성 파일 N개 제외.
 
 4. Extract one version's code (for the backup the candidate asked for):
    ```bash
@@ -58,10 +59,10 @@ Answer inbound like "1교시 최종 제출 내역 확인해 주세요", "초기�
    node "${CLAUDE_PLUGIN_ROOT}/scripts/candidate-submissions-cli.mjs" code --user-id <ID> --id <ROW_ID> --source run|submit|saved|coderun [--out <file>]
    # an S3 folder as it is now (multi-file, labs, opencode, and CODE submits); default folder submit_answer
    node "${CLAUDE_PLUGIN_ROOT}/scripts/candidate-submissions-cli.mjs" code --user-id <ID> --source s3 --assessment <ID> --task <TASK_ID> \
-     [--folder submit_answer|save|run_code|backup] [--out <dir>]
+     [--folder submit_answer|save|run_code|backup] [--all-files] [--out <dir>]
    ```
    - A DB id must belong to that user (`CODE_NOT_FOUND` otherwise). The S3 prefix is built from the resolved user's uuid, so it cannot reach another candidate's files.
-   - S3 downloads take the folder as it is now, into a new timestamped folder each run (`--out` must be empty). For a lab or opencode task, `--folder backup` is the candidate's latest workspace.
+   - S3 downloads take the folder as it is now with one `aws s3 sync`, into a new owner-only folder each run (`--out` must be a new or empty folder). Dependency folders are skipped unless `--all-files` is given; a lab backup can hold thousands of dependency files. For a lab or opencode task, `--folder backup` is the candidate's latest workspace.
    - The CLI prints file paths, sizes and (for DB rows) line count and sha256 — never the code. Do not cat the files into the conversation; tell the user where they are.
 
 5. Errors: `AWS_AUTH` → `codepresso:aws-login`, then rerun. `USER_NOT_FOUND`, `SESSION_NOT_FOUND`, `TASK_NOT_IN_ASSESSMENT` → report as is; for the last one run `final` to list the assessment's tasks.
@@ -70,6 +71,7 @@ Answer inbound like "1교시 최종 제출 내역 확인해 주세요", "초기�
 </Steps>
 
 ## Limits
+- `coderun_history_partitioned` has no assessment column: rows are matched by user, task and the session time ±5 minutes, so a run of the same task outside the assessment in that span would also show.
 - Live opt (Seoul cluster) only.
 - The editor's unsaved state is not stored anywhere; between two auto-saves or runs nothing is recoverable.
 - `submission_code_history` and `saved_user_code` exist only for code tasks; multiple-choice and essay answers appear only in `test_template_submission`.
