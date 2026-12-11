@@ -329,15 +329,17 @@ export function lockStaleMinutes(cfg = {}) {
  * Tools the headless reviewer may use. Posting goes through the CLI, so no raw `gh` is allowed.
  * - Bash: only `node "<cliPath>" ...`. A loose `node *pr-review-cli.mjs*` would also match
  *   `node -e "<any code>" pr-review-cli.mjs`.
- * - Read/Write: only the work dir (the run's cwd, so Grep/Glob work there without a rule).
+ * - Read/Edit: only the work dir (the run's cwd, so Grep/Glob work there without a rule).
  *   Plain `Read` would let text planted in a diff read ~/.aws or the gh token and post it.
+ *   File writes are matched by `Edit(path)` rules; Claude Code ignores `Write(path)` (it warns
+ *   "not matched by file permission checks"), so the review body could not be written.
  *   Code in other repos is read through the CLI `file` command, which `guardFileRepo` checks.
  */
 export function buildAllowedTools(mode, cliPath) {
   const tools = [
     `Bash(node "${toSlashes(cliPath)}" *)`,
     'Read(~/.codepresso/pr-review/**)',
-    'Write(~/.codepresso/pr-review/**)',
+    'Edit(~/.codepresso/pr-review/**)',
     'Agent',
   ];
   if (mode === 'workflow') tools.push('Workflow');

@@ -295,6 +295,9 @@ describe('lock / scheduler helpers', () => {
     const tools = buildAllowedTools('simple', '/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs');
     assert.equal(tools[0], 'Bash(node "/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs" *)');
     assert.ok(tools.includes('Read(~/.codepresso/pr-review/**)'));
+    // Claude Code matches file writes with Edit(path) rules only; Write(path) is ignored.
+    assert.ok(tools.includes('Edit(~/.codepresso/pr-review/**)'));
+    assert.equal(tools.some((t) => t.startsWith('Write(')), false);
     // No unscoped readers and no loose Bash pattern that `node -e "..." pr-review-cli.mjs` could match.
     for (const t of ['Read', 'Grep', 'Glob', 'Bash(node *pr-review-cli.mjs*)']) assert.equal(tools.includes(t), false, t);
   });
