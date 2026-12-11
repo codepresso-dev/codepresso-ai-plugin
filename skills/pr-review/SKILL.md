@@ -15,7 +15,7 @@ The deterministic parts (which PRs need a review, diffs, posting, de-dup) live i
 <Use_When>
 - `/codepresso:pr-review <pr-url>` — review one PR now
 - `/codepresso:pr-review` with no URL — poll and review every PR that qualifies (works with `/loop 10m /codepresso:pr-review`)
-- The OS scheduler runs `claude -p "/codepresso:pr-review <url> --auto"` (set up by `install-schedule`)
+- The OS scheduler runs `claude -p "/codepresso:pr-review <url> --auto --cli "<path>""` (set up by `install-schedule`)
 </Use_When>
 
 <Do_Not_Use_When>
@@ -31,6 +31,11 @@ The deterministic parts (which PRs need a review, diffs, posting, de-dup) live i
 
 <Flags>
 - `--auto` — headless run from the scheduler. Ask nothing, use no AskUserQuestion, post at the end.
+  The whole run is stopped after `reviewTimeoutMinutes` (default 10), so keep it short: no extra
+  passes beyond the steps below.
+- `--cli "<path>"` — given with `--auto`. Run every CLI command below as `node "<path>" ...`, with
+  exactly that path in place of `"${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs"`. Nothing else
+  is allowed to run, and only files under `~/.codepresso/pr-review/` can be read or written.
 - `--dry-run` — do everything except posting; show the final comment to the user.
 </Flags>
 
@@ -60,7 +65,9 @@ The JSON gives you:
 - `files.fullDiff` — **the whole PR (base → head). This is what you review.** `fullDiffChars`,
   `changedFiles` tell you how big it is
 - `files.incrementalDiff` — changes since the commit I last reviewed. Use it only to know *what is new*
-  and to check my earlier comments (may be `null`; then use `newCommits` and read `note`)
+  and to check my earlier comments (may be `null`; then use `newCommits`). Read `note`: when the
+  author merged the target branch, or the old commit is gone, the file lists each new commit's own
+  diff instead, and merges of the target branch are left out — that code is not part of this PR
 - `files.reviewBody` — where to write the final comment
 - `mode` — `simple` or `workflow`; `postWhenClean`
 
@@ -71,6 +78,8 @@ elsewhere in the PR:
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" file <owner/repo> <headSha> <path>
 ```
+`file` also reads another repo (a service this PR calls, a shared library) at a branch or SHA there.
+In `--auto` runs that works only for public repos and repos the PR author can read.
 
 If `eligibleNow` is false in an interactive run, tell the user the `reason` and ask whether to review
 anyway. In `--auto` runs, stop (do not post).
@@ -131,7 +140,7 @@ count as resolved.
 ## 3. Second pass — verify (mandatory, mode `simple`)
 
 Start **one** fresh `Agent` (subagent_type `general-purpose`). Give it:
-- the diff file paths (it must check claims against `fullDiff`, the whole PR) and the `file` command above,
+- the diff file paths (it must check claims against `fullDiff`, the whole PR) and the `file` command above, written out exactly as you run it (in `--auto` runs, with the `--cli` path),
 - the PR's `headSha` and repo,
 - the draft findings as a numbered list (file, line, claim, class) — **not** your reasoning.
 
@@ -232,11 +241,14 @@ Write the comment to `files.reviewBody` with `Write`, then:
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" post <pr-url> --sha <headSha> --body-file <files.reviewBody>
 ```
+`<headSha>` is the full 40-character `pr.headSha` from `context.json` (not the 7-character one in the
+title); `post` refuses a short SHA or one that is not a commit of this PR.
 Add `--dry-run` when the user passed it. The CLI posts a review **comment** (never approve/request
 changes), adds the branch-update request when the PR is behind its target branch, adds a hidden
 `<!-- codepresso:pr-review sha=... -->` marker, and records the SHA so the same commit is never reviewed twice.
-In `--auto` runs `context`, `file` and `post` only accept the PR this run was started for; a refusal
-(`blocked: ...`) means something asked you to touch another repo or PR — do not retry, keep reviewing.
+In `--auto` runs `context` and `post` only accept the PR this run was started for, and `file` only its
+repo plus repos the PR author can read; a refusal (`blocked: ...`) means something asked you to touch
+another repo or PR — do not retry, keep reviewing.
 
 ## 6. Report
 

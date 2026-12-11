@@ -109,20 +109,62 @@ export function hasMarkerFor(pr, viewer, sha) {
   return bodies.some((b) => extractMarkerSha(b) === sha);
 }
 
+const isNullSha = (sha) => !sha || /^0+$/.test(sha);
+
+/**
+ * The branch head right after the last push at or before `at`, from repository activity
+ * (`pushes` = [{ after, timestamp }]). null when no push that old is known.
+ */
+export function headAt(pushes, at) {
+  const t = Date.parse(at);
+  let best = null;
+  for (const p of pushes ?? []) {
+    const pt = Date.parse(p.timestamp);
+    if (isNullSha(p.after) || !(pt <= t)) continue;
+    if (!best || pt > Date.parse(best.timestamp)) best = p;
+  }
+  return best?.after ?? null;
+}
+
+/** When `sha` was pushed (the latest push that left the branch at it), or null. */
+export function pushedAt(pushes, sha) {
+  const times = (pushes ?? []).filter((p) => p.after === sha).map((p) => Date.parse(p.timestamp)).filter((t) => !Number.isNaN(t));
+  return times.length ? Math.max(...times) : null;
+}
+
 /**
  * Commits pushed after the viewer's latest activity.
  * - Anchored on a review: commits after the reviewed commit (position in the list).
- *   Falls back to time when that commit is gone (force-push).
- * - Anchored on a conversation comment: commits whose committedDate is later.
+ * - Anchored on a conversation comment, or the reviewed commit is gone (force-push): commits after
+ *   the head as of the last push before the activity (`pushes`). committedDate is when the commit
+ *   was made, not pushed, so a commit made before my comment and pushed after it would be missed.
+ * - No push data: commits whose committedDate is later.
  */
-export function commitsAfter(pr, activity) {
+export function commitsAfter(pr, activity, pushes = null) {
   const commits = (pr.commits?.nodes ?? []).map((n) => n.commit).filter(Boolean);
-  if (activity.commitOid) {
-    const idx = commits.findIndex((c) => c.oid === activity.commitOid);
-    if (idx !== -1) return commits.slice(idx + 1);
-  }
+  const after = (oid) => {
+    const idx = commits.findIndex((c) => c.oid === oid);
+    return idx === -1 ? null : commits.slice(idx + 1);
+  };
+  const byReview = activity.commitOid ? after(activity.commitOid) : null;
+  if (byReview) return byReview;
+  const byPush = after(headAt(pushes, activity.at));
+  if (byPush) return byPush;
   const t = Date.parse(activity.at);
   return commits.filter((c) => Date.parse(c.committedDate) > t);
+}
+
+/**
+ * Whether the push history is worth one more API call for this PR: the PR is about to be
+ * reviewed (settle/activeSince should use push time), or "no new commits" was decided by commit
+ * time because my last activity is not tied to a commit still in the PR.
+ */
+export function wantsPushes(result, pr, viewer) {
+  if (['new-commits-after-comment', 'settling', 'before-active-since'].includes(result.reason)) return true;
+  if (result.reason !== 'no-new-commits') return false;
+  const act = latestViewerActivity(pr, viewer);
+  const oids = (pr.commits?.nodes ?? []).map((n) => n.commit?.oid);
+  return !act?.commitOid || !oids.includes(act.commitOid);
 }
 
 /**
@@ -150,7 +192,7 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
   const activity = latestViewerActivity(pr, viewer);
   if (!activity) return skip('no-comment');
 
-  const newCommits = commitsAfter(pr, activity);
+  const newCommits = commitsAfter(pr, activity, opts.pushes);
   if (newCommits.length === 0) return skip('no-new-commits');
 
   const headSha = pr.headRefOid;
@@ -159,7 +201,8 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
   // `context` runs inside an attempt `tick` already counted, so it must not count it against itself.
   if (!opts.ignoreAttempts && (entry?.attempts?.[headSha] ?? 0) >= (opts.maxAttempts ?? 2)) return skip('gave-up');
 
-  const newest = Math.max(...newCommits.map((c) => Date.parse(c.committedDate) || 0));
+  // Push time when known: a commit made yesterday and pushed a minute ago is not settled.
+  const newest = pushedAt(opts.pushes, headSha) ?? Math.max(...newCommits.map((c) => Date.parse(c.committedDate) || 0));
   // Set at install time so the first tick does not flood old PRs with reviews.
   if (opts.activeSince && newest < Date.parse(opts.activeSince)) return skip('before-active-since');
 
@@ -189,13 +232,14 @@ export function buildSearchQueries() {
 }
 
 const PR_FIELDS = `
-  number url title isDraft state headRefOid
+  number url title isDraft state headRefOid headRefName
   repository { nameWithOwner }
+  headRepository { nameWithOwner }
   author { login }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
   reviews(last: 50) { nodes { author { login } submittedAt state body commit { oid } } }
   comments(last: 50) { nodes { author { login } createdAt body } }
-  commits(last: 100) { nodes { commit { oid committedDate } } }`;
+  commits(last: 100) { nodes { commit { oid committedDate parents { totalCount } } } }`;
 
 export const SEARCH_GRAPHQL = `
 query($q: String!) {
@@ -271,15 +315,28 @@ export function isLockStale(lock, now, staleMinutes = 60) {
   return !t || now.getTime() - t > staleMinutes * 60_000;
 }
 
+export const DEFAULT_REVIEW_TIMEOUT_MINUTES = 10;
+
+/** Longest a healthy tick can hold the lock: every PR hits its time limit, plus 5 minutes for polling. */
+export function lockStaleMinutes(cfg = {}) {
+  const perPr = cfg.reviewTimeoutMinutes ?? DEFAULT_REVIEW_TIMEOUT_MINUTES;
+  return (cfg.maxPerRun ?? 3) * perPr + 5;
+}
+
 // --- Headless Claude invocation --------------------------------------------
 
-/** Tools the headless reviewer may use. Posting goes through the CLI, so no raw `gh` is allowed. */
-export function buildAllowedTools(mode) {
+/**
+ * Tools the headless reviewer may use. Posting goes through the CLI, so no raw `gh` is allowed.
+ * - Bash: only `node "<cliPath>" ...`. A loose `node *pr-review-cli.mjs*` would also match
+ *   `node -e "<any code>" pr-review-cli.mjs`.
+ * - Read/Write: only the work dir (the run's cwd, so Grep/Glob work there without a rule).
+ *   Plain `Read` would let text planted in a diff read ~/.aws or the gh token and post it.
+ *   Code in other repos is read through the CLI `file` command, which `guardFileRepo` checks.
+ */
+export function buildAllowedTools(mode, cliPath) {
   const tools = [
-    'Bash(node *pr-review-cli.mjs*)',
-    'Read',
-    'Grep',
-    'Glob',
+    `Bash(node "${toSlashes(cliPath)}" *)`,
+    'Read(~/.codepresso/pr-review/**)',
     'Write(~/.codepresso/pr-review/**)',
     'Agent',
   ];
@@ -287,10 +344,57 @@ export function buildAllowedTools(mode) {
   return tools;
 }
 
-export function buildClaudeArgs(url, { mode = 'simple', model = null } = {}) {
-  const args = ['-p', `/codepresso:pr-review ${url} --auto`, '--allowedTools', ...buildAllowedTools(mode)];
+/** Forward slashes, so the path the skill is told to run is byte-for-byte the one the rule allows. */
+export function toSlashes(p) {
+  return String(p).replace(/\\/g, '/');
+}
+
+export function buildClaudeArgs(url, { mode = 'simple', model = null, cliPath } = {}) {
+  const prompt = `/codepresso:pr-review ${url} --auto --cli "${toSlashes(cliPath)}"`;
+  const args = ['-p', prompt, '--allowedTools', ...buildAllowedTools(mode, cliPath)];
   if (model) args.push('--model', model);
   return args;
+}
+
+/**
+ * Quote one argument for a `shell: true` spawn on Windows (cmd.exe → claude.cmd → node).
+ * node parses the command line with the MSVCRT rules: backslashes are literal unless they come
+ * before a quote, so those (and any at the end, before the closing quote) are doubled.
+ */
+export function quoteWindowsArg(a) {
+  const s = String(a);
+  if (s !== '' && !/[\s"&|<>^()*%!]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+/** Why `post --sha` is refused, or null: a full SHA that is one of the PR's commits. */
+export function shaProblem(sha, prCommitOids) {
+  if (!/^[0-9a-f]{40}$/.test(String(sha))) return `--sha must be the full 40-character commit SHA (context.json pr.headSha), got ${sha}`;
+  if (!prCommitOids.includes(sha)) return `--sha ${sha} is not a commit of this PR`;
+  return null;
+}
+
+/**
+ * What to write as `incremental.diff`.
+ * - compare: one diff from my last reviewed commit to head, when that commit is still in the PR
+ *   and no target-branch merge came after it (a compare would show the whole merged branch as new).
+ * - per-commit: each non-merge new commit's own diff, in order.
+ * - none: nothing new to show.
+ */
+export function planIncremental({ baseSha, headSha, newCommits, maxCommits = 30 }) {
+  const merges = newCommits.filter((c) => (c.parents?.totalCount ?? 1) > 1);
+  if (baseSha && baseSha !== headSha && merges.length === 0) return { mode: 'compare', note: null };
+  const own = newCommits.filter((c) => (c.parents?.totalCount ?? 1) <= 1);
+  if (own.length === 0) {
+    return { mode: 'none', commits: [], note: merges.length ? 'The new commits are only merges of the target branch.' : null };
+  }
+  const notes = [];
+  if (merges.length) notes.push(`Left out ${merges.length} merge commit(s) that bring in the target branch.`);
+  else if (!baseSha) notes.push('My last comment was not tied to a commit.');
+  else notes.push('The last reviewed commit is gone (force-push).');
+  notes.push('incremental.diff lists each new commit separately, so a later commit may change an earlier one.');
+  if (own.length > maxCommits) notes.push(`Only the last ${maxCommits} of ${own.length} new commits are included.`);
+  return { mode: 'per-commit', commits: own.slice(-maxCommits), note: notes.join(' ') };
 }
 
 /**
@@ -309,7 +413,8 @@ export const TARGET_ENV = 'CODEPRESSO_PR_REVIEW_TARGET';
 /**
  * Text in a diff or comment can tell the model to read another repo and post it somewhere else.
  * In a headless run `context`/`post` must stay on the target PR and `file` on its repo
- * (`number` undefined = repo-only check). Returns why the call is refused, or null.
+ * (`number` undefined = repo-only check; the CLI then also allows repos the PR author can read).
+ * Returns why the call is refused, or null.
  */
 export function targetViolation(target, { repo, number }) {
   if (!target) return null;
@@ -318,6 +423,11 @@ export function targetViolation(target, { repo, number }) {
   if (String(repo).toLowerCase() !== t.repo.toLowerCase()) return `this run may only use ${t.repo}, got ${repo}`;
   if (number !== undefined && number !== t.number) return `this run may only use ${target}, got ${repo}#${number}`;
   return null;
+}
+
+/** `GET repos/{repo}/collaborators/{user}/permission` → `.permission` values that mean "can read the code". */
+export function allowsRead(permission) {
+  return ['admin', 'maintain', 'write', 'triage', 'read'].includes(permission);
 }
 
 /** REST payload for a COMMENT review pinned to the reviewed SHA (not whatever the head is at post time). */

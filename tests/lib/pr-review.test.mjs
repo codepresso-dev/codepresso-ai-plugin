@@ -1,14 +1,17 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
   commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
   isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
   hasTeamRequest, pickClaudePath, buildReviewPayload, applyUpdateBranchLine, targetViolation, TARGET_ENV,
-  buildSchtasksXml, buildSchtasksArgs,
+  buildSchtasksXml, buildSchtasksArgs, hasMarkerFor, buildTickShim,
+  headAt, pushedAt, wantsPushes, planIncremental, shaProblem, allowsRead, buildAllowedTools,
+  quoteWindowsArg, lockStaleMinutes,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -174,6 +177,83 @@ describe('evaluatePr', () => {
   });
 });
 
+describe('push history', () => {
+  const pushes = [
+    { after: 'aaa1111', timestamp: '2026-12-09T00:31:00Z' },
+    { after: 'bbb2222', timestamp: '2026-12-09T01:40:00Z' }, // made 01:30, pushed after my 01:35 comment
+    { after: 'ccc3333', timestamp: '2026-12-09T02:50:00Z' }, // made 02:00, pushed 02:50
+  ];
+  const commented = (at) => makePr({ reviews: { nodes: [] }, reviewRequests: { nodes: [{ requestedReviewer: { login: ME } }] },
+    comments: { nodes: [{ author: { login: ME }, createdAt: at, body: 'please fix' }] } });
+
+  it('finds the head as of a time and when a SHA was pushed', () => {
+    assert.equal(headAt(pushes, '2026-12-09T01:35:00Z'), 'aaa1111');
+    assert.equal(headAt(pushes, '2026-12-09T00:00:00Z'), null);
+    assert.equal(headAt([{ after: '0000000000000000000000000000000000000000', timestamp: '2026-12-09T00:00:00Z' }], '2026-12-09T01:00:00Z'), null);
+    assert.equal(pushedAt(pushes, 'ccc3333'), Date.parse('2026-12-09T02:50:00Z'));
+    assert.equal(pushedAt(pushes, 'nope'), null);
+  });
+
+  it('counts a commit made before my comment but pushed after it', () => {
+    const pr = commented('2026-12-09T01:35:00Z');
+    const act = latestViewerActivity(pr, ME);
+    assert.deepEqual(commitsAfter(pr, act).map((c) => c.oid), ['ccc3333']); // commit time misses bbb2222
+    assert.deepEqual(commitsAfter(pr, act, pushes).map((c) => c.oid), ['bbb2222', 'ccc3333']);
+  });
+
+  it('settles on push time, not commit time', () => {
+    const at = new Date('2026-12-09T02:55:00Z'); // 55 min after ccc3333 was made, 5 min after it was pushed
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, at, { settleMinutes: 10 }).eligible, true);
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, at, { settleMinutes: 10, pushes }).reason, 'settling');
+  });
+
+  it('asks for push history only when it can change the answer', () => {
+    const near = evaluatePr(makePr(), ME, { prs: {} }, NOW, {});
+    assert.equal(wantsPushes(near, makePr(), ME), true);
+    assert.equal(wantsPushes({ reason: 'already-reviewed' }, makePr(), ME), false);
+    // "no new commits" after a review on a commit still in the PR is certain; after a comment it is not.
+    const reviewedHead = makePr({ reviews: { nodes: [{ author: { login: ME }, submittedAt: '2026-12-09T03:00:00Z', state: 'COMMENTED', commit: { oid: 'ccc3333' } }] } });
+    assert.equal(wantsPushes({ reason: 'no-new-commits' }, reviewedHead, ME), false);
+    assert.equal(wantsPushes({ reason: 'no-new-commits' }, commented('2026-12-09T03:00:00Z'), ME), true);
+  });
+});
+
+describe('incremental diff plan', () => {
+  const c = (oid, parents = 1) => ({ oid, parents: { totalCount: parents } });
+  it('compares from the reviewed commit when no target-branch merge came after it', () => {
+    assert.equal(planIncremental({ baseSha: 'a', headSha: 'c', newCommits: [c('b'), c('c')] }).mode, 'compare');
+  });
+  it('lists own commits one by one and leaves merges out', () => {
+    const plan = planIncremental({ baseSha: 'a', headSha: 'd', newCommits: [c('b'), c('m', 2), c('d')] });
+    assert.equal(plan.mode, 'per-commit');
+    assert.deepEqual(plan.commits.map((x) => x.oid), ['b', 'd']);
+    assert.match(plan.note, /1 merge commit/);
+  });
+  it('handles a comment anchor, merge-only pushes and long histories', () => {
+    assert.equal(planIncremental({ baseSha: null, headSha: 'c', newCommits: [c('c')] }).mode, 'per-commit');
+    assert.equal(planIncremental({ baseSha: 'a', headSha: 'm', newCommits: [c('m', 2)] }).mode, 'none');
+    assert.equal(planIncremental({ baseSha: 'a', headSha: 'a', newCommits: [] }).mode, 'none');
+    const many = Array.from({ length: 35 }, (_, i) => c(`x${i}`));
+    const plan = planIncremental({ baseSha: null, headSha: 'x34', newCommits: many });
+    assert.equal(plan.commits.length, 30);
+    assert.equal(plan.commits[0].oid, 'x5');
+  });
+});
+
+describe('post guards', () => {
+  const full = 'c'.repeat(40);
+  it('needs the full SHA of a commit in the PR', () => {
+    assert.equal(shaProblem(full, ['a'.repeat(40), full]), null);
+    assert.match(shaProblem('ccc3333', [full]), /40-character/);
+    assert.match(shaProblem('d'.repeat(40), [full]), /not a commit of this PR/);
+  });
+  it('treats every GitHub role but none as able to read', () => {
+    for (const p of ['admin', 'maintain', 'write', 'triage', 'read']) assert.equal(allowsRead(p), true, p);
+    assert.equal(allowsRead('none'), false);
+    assert.equal(allowsRead(''), false);
+  });
+});
+
 describe('state file', () => {
   let tmp;
   beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'cp-prr-')); });
@@ -202,12 +282,41 @@ describe('lock / scheduler helpers', () => {
   });
 
   it('builds headless claude args; Workflow only in workflow mode', () => {
-    const simple = buildClaudeArgs('https://github.com/a/b/pull/1');
+    const cli = 'C:\\Users\\u\\.claude\\plugins\\cache\\codepresso\\scripts\\pr-review-cli.mjs';
+    const simple = buildClaudeArgs('https://github.com/a/b/pull/1', { cliPath: cli });
     assert.equal(simple[0], '-p');
-    assert.equal(simple[1], '/codepresso:pr-review https://github.com/a/b/pull/1 --auto');
+    assert.equal(simple[1], '/codepresso:pr-review https://github.com/a/b/pull/1 --auto --cli "C:/Users/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs"');
     assert.equal(simple.includes('Workflow'), false);
-    assert.equal(buildClaudeArgs('u', { mode: 'workflow', model: 'opus' }).includes('Workflow'), true);
-    assert.deepEqual(buildClaudeArgs('u', { model: 'opus' }).slice(-2), ['--model', 'opus']);
+    assert.equal(buildClaudeArgs('u', { mode: 'workflow', model: 'opus', cliPath: cli }).includes('Workflow'), true);
+    assert.deepEqual(buildClaudeArgs('u', { model: 'opus', cliPath: cli }).slice(-2), ['--model', 'opus']);
+  });
+
+  it('allows only the exact CLI and the work dir', () => {
+    const tools = buildAllowedTools('simple', '/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs');
+    assert.equal(tools[0], 'Bash(node "/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs" *)');
+    assert.ok(tools.includes('Read(~/.codepresso/pr-review/**)'));
+    // No unscoped readers and no loose Bash pattern that `node -e "..." pr-review-cli.mjs` could match.
+    for (const t of ['Read', 'Grep', 'Glob', 'Bash(node *pr-review-cli.mjs*)']) assert.equal(tools.includes(t), false, t);
+  });
+
+  it('sizes the lock to the longest healthy tick', () => {
+    assert.equal(lockStaleMinutes({}), 3 * 10 + 5);
+    assert.equal(lockStaleMinutes({ maxPerRun: 2, reviewTimeoutMinutes: 20 }), 45);
+  });
+
+  it('quotes Windows args so node reads them back unchanged', () => {
+    assert.equal(quoteWindowsArg('plain'), 'plain');
+    assert.equal(quoteWindowsArg('a b'), '"a b"');
+    assert.equal(quoteWindowsArg('say "hi"'), '"say \\"hi\\""');
+    assert.equal(quoteWindowsArg('C:\\dir with space\\'), '"C:\\dir with space\\\\"');
+    assert.equal(quoteWindowsArg('x\\"y z'), '"x\\\\\\"y z"');
+    assert.equal(quoteWindowsArg(''), '""');
+  });
+  it('round-trips quoted args through a real Windows command line', { skip: process.platform !== 'win32' }, () => {
+    const args = ['a b', 'say "hi"', 'C:\\dir with space\\', 'Bash(node "C:/x y/cli.mjs" *)'];
+    const line = [process.execPath, '-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', ...args].map(quoteWindowsArg).join(' ');
+    const res = spawnSync(line, { shell: true, encoding: 'utf-8' });
+    assert.deepEqual(JSON.parse(res.stdout), args);
   });
 
   it('replaces its own crontab line and keeps others', () => {
@@ -302,5 +411,51 @@ describe('Windows task XML', () => {
   });
   it('registers from the XML file', () => {
     assert.deepEqual(buildSchtasksArgs('C:\\t.xml'), ['/Create', '/F', '/TN', TASK_NAME, '/XML', 'C:\\t.xml']);
+  });
+});
+
+describe('marker in a review body', () => {
+  it('counts an automatic review posted as a review, not only as a comment', () => {
+    const pr = makePr({ reviews: { nodes: [
+      { author: { login: ME }, submittedAt: '2026-12-09T01:00:00Z', state: 'COMMENTED', body: 'see inline', commit: { oid: 'aaa1111' } },
+      { author: { login: ME }, submittedAt: '2026-12-09T02:30:00Z', state: 'COMMENTED', body: `ok\n\n${buildMarker('ccc3333')}`, commit: { oid: 'ccc3333' } },
+    ] } });
+    assert.equal(hasMarkerFor(pr, ME, 'ccc3333'), true);
+    assert.equal(hasMarkerFor(pr, 'someone-else', 'ccc3333'), false);
+    assert.equal(hasMarkerFor(pr, ME, 'bbb2222'), false);
+  });
+});
+
+describe('tick shim', () => {
+  let tmp;
+  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'cp-shim-')); });
+  afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
+
+  // A fake plugin root whose pr-review-cli.mjs prints which root it was loaded from and its args.
+  function fakeRoot(name) {
+    const root = join(tmp, name);
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    writeFileSync(join(root, 'scripts', 'pr-review-cli.mjs'),
+      `process.stdout.write(JSON.stringify({ root: ${JSON.stringify(name)}, args: process.argv.slice(2) }));\n`);
+    return root;
+  }
+  function runShim(fallbackRoot, installed) {
+    const config = join(tmp, 'claude');
+    mkdirSync(join(config, 'plugins'), { recursive: true });
+    if (installed) writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify(installed));
+    const shim = join(tmp, 'shim.mjs');
+    writeFileSync(shim, buildTickShim(fallbackRoot));
+    const res = spawnSync(process.execPath, [shim, 'tick'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_CONFIG_DIR: config } });
+    return JSON.parse(res.stdout);
+  }
+
+  it('runs the currently installed version', () => {
+    const current = fakeRoot('v2');
+    const got = runShim(fakeRoot('v1'), { plugins: { 'other@x': [{ installPath: fakeRoot('other') }], 'codepresso@team': [{ installPath: current }] } });
+    assert.deepEqual(got, { root: 'v2', args: ['tick'] });
+  });
+  it('falls back to the install-time path when the current one is missing or unreadable', () => {
+    assert.equal(runShim(fakeRoot('v1'), { plugins: { 'codepresso@team': [{ installPath: join(tmp, 'deleted') }] } }).root, 'v1');
+    assert.equal(runShim(fakeRoot('v1'), null).root, 'v1');
   });
 });

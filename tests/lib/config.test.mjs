@@ -270,3 +270,29 @@ describe('isTaskWorkflowEnabled', () => {
     assert.strictEqual(isTaskWorkflowEnabled({ notion: { taskWorkflow: true } }), false);
   });
 });
+
+describe('prReview config', () => {
+  it('defaults to a 10-minute review limit and validates cleanly', () => {
+    const config = loadConfig('/tmp/nonexistent-codepresso-test-dir-12345', { globalConfigPath: '/tmp/nonexistent-global-codepresso-config.json' });
+    assert.strictEqual(config.prReview.reviewTimeoutMinutes, 10);
+    assert.deepStrictEqual(validateConfig({ prReview: config.prReview }), []);
+  });
+
+  it('rejects values the CLI cannot use', () => {
+    const bad = (prReview) => validateConfig({ prReview });
+    assert.match(bad({ intervalMinutes: 0 }).join(), /intervalMinutes should be an integer 1\.\.59/);
+    assert.match(bad({ intervalMinutes: 60 }).join(), /intervalMinutes/);
+    assert.match(bad({ maxAttempts: 0 }).join(), /maxAttempts should be an integer >= 1/);
+    assert.match(bad({ maxPerRun: 0 }).join(), /maxPerRun/);
+    assert.match(bad({ reviewTimeoutMinutes: 0 }).join(), /reviewTimeoutMinutes should be an integer 1\.\.60/);
+    assert.match(bad({ reviewTimeoutMinutes: 2.5 }).join(), /reviewTimeoutMinutes/);
+    assert.match(bad({ settleMinutes: -1 }).join(), /settleMinutes/);
+    assert.match(bad({ mode: 'fast' }).join(), /prReview.mode/);
+    assert.match(bad({ workHours: { days: [7] } }).join(), /workHours.days/);
+    assert.match(bad({ workHours: { start: '9am' } }).join(), /workHours.start/);
+  });
+
+  it('accepts the edges of each range', () => {
+    assert.deepStrictEqual(validateConfig({ prReview: { intervalMinutes: 1, settleMinutes: 0, maxPerRun: 1, maxAttempts: 1, reviewTimeoutMinutes: 60 } }), []);
+  });
+});

@@ -112,6 +112,7 @@ const DEFAULT_CONFIG = {
     workHours: { days: [1, 2, 3, 4, 5], start: '09:00', end: '19:00' }, // local time, end exclusive
     maxPerRun: 3,                 // PRs reviewed per tick
     maxAttempts: 2,               // failed runs per head SHA before giving up
+    reviewTimeoutMinutes: 10,     // one PR's whole headless review is stopped after this (chosen at setup)
     postWhenClean: true,          // post a short "all addressed, nothing new" note when no findings survive
     repos: [],                    // optional allowlist of "owner/repo"; empty = every repo
     activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
@@ -388,9 +389,20 @@ export function validateConfig(config) {
     if (pr.mode && !['simple', 'workflow'].includes(pr.mode)) {
       warnings.push(`prReview.mode "${pr.mode}" is not valid. Use: simple, workflow`);
     }
-    for (const key of ['intervalMinutes', 'settleMinutes', 'maxPerRun', 'maxAttempts']) {
-      if (typeof pr[key] !== 'undefined' && (typeof pr[key] !== 'number' || pr[key] < 0)) {
-        warnings.push(`prReview.${key} should be a non-negative number, got ${pr[key]}`);
+    // Ranges the CLI actually accepts: install-schedule takes 1..59 for the interval, a 0 for
+    // maxPerRun/maxAttempts would mean no review ever runs.
+    const ranges = {
+      intervalMinutes: [1, 59],
+      settleMinutes: [0, Infinity],
+      maxPerRun: [1, Infinity],
+      maxAttempts: [1, Infinity],
+      reviewTimeoutMinutes: [1, 60],
+    };
+    for (const [key, [min, max]] of Object.entries(ranges)) {
+      const v = pr[key];
+      if (typeof v !== 'undefined' && (!Number.isInteger(v) || v < min || v > max)) {
+        const range = max === Infinity ? `>= ${min}` : `${min}..${max}`;
+        warnings.push(`prReview.${key} should be an integer ${range}, got ${JSON.stringify(v)}`);
       }
     }
     const wh = pr.workHours;

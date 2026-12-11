@@ -162,9 +162,10 @@ configure Notion/sprint workflow integration, and write config files.
    - Ask using AskUserQuestion: "Review mode?"
      - **simple (Recommended)** — one review pass + one verification pass. Cheaper and faster.
      - **workflow** — multi-agent Workflow (parallel reviewers + per-finding verification). More thorough, uses noticeably more tokens. Choosing this is the user's opt-in for the Workflow tool in this skill.
-   - Ask work hours (default Mon–Fri 09:00–19:00, local time) and polling interval (default 10 minutes). Mention: a review starts only after the newest commit is `settleMinutes` (default 10) old, so authors can finish pushing.
-   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`; keep other keys).
-   - Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" install-schedule --interval <N>`. This registers an OS scheduler task (Windows Task Scheduler / crontab) that runs every N minutes; the script itself skips outside work hours. It also sets `prReview.enabled: true`, `activeSince` (older commits never trigger) and `claudePath`.
+   - Ask work hours (default Mon–Fri 09:00–19:00, local time) and polling interval (default 10 minutes). Mention: a review starts only after the newest commit has been pushed `settleMinutes` (default 10) ago, so authors can finish pushing.
+   - Ask using AskUserQuestion: "Time limit for one PR's review?" — **10 minutes (Recommended)** / 5 minutes / 20 minutes (Other: any whole number 1–60). The headless run is stopped at the limit and retried on a later tick (up to `maxAttempts`). `workflow` mode runs more agents and takes longer than `simple`, so suggest a longer limit there.
+   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`, `reviewTimeoutMinutes`; keep other keys).
+   - Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" install-schedule --interval <N> --review-timeout <M>`. This registers an OS scheduler task (Windows Task Scheduler / crontab) that runs every N minutes; the script itself skips outside work hours. It also sets `prReview.enabled: true`, `activeSince` (older commits never trigger) and `claudePath`.
    - Verify with `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" status` and `... poll`, then report which PRs would be reviewed now.
    - Tell the user: no Claude session needs to be open. To stop: `pr-review-cli.mjs uninstall-schedule`. Logs: `~/.codepresso/logs/pr-review-YYYY-MM-DD.log`.
 </Steps>
