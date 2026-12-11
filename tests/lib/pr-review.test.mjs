@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -291,6 +291,18 @@ describe('lock / scheduler helpers', () => {
     assert.deepEqual(buildClaudeArgs('u', { model: 'opus', cliPath: cli }).slice(-2), ['--model', 'opus']);
   });
 
+  it('loads no settings file in the headless run, and the plugin from its own dir', () => {
+    const root = 'C:\\Users\\u\\.claude\\plugins\\cache\\codepresso';
+    const args = buildClaudeArgs('u', { cliPath: `${root}\\scripts\\pr-review-cli.mjs`, pluginRoot: root });
+    // --allowedTools only adds to the user's allow rules; an empty source list keeps those out.
+    const i = args.indexOf('--setting-sources');
+    assert.ok(i !== -1);
+    assert.equal(args[i + 1], '');
+    assert.ok(args.includes('--strict-mcp-config'));
+    assert.equal(args[args.indexOf('--plugin-dir') + 1], root);
+    assert.ok(args.indexOf('--plugin-dir') < args.indexOf('--allowedTools'), 'flags before the variadic --allowedTools');
+  });
+
   it('allows only the exact CLI and the work dir', () => {
     const tools = buildAllowedTools('simple', '/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs');
     assert.equal(tools[0], 'Bash(node "/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs" *)');
@@ -442,15 +454,15 @@ describe('tick shim', () => {
       `process.stdout.write(JSON.stringify({ root: ${JSON.stringify(name)}, args: process.argv.slice(2) }));\n`);
     return root;
   }
-  function runShim(fallbackRoot, installed) {
+  function spawnShim(fallbackRoot, installed) {
     const config = join(tmp, 'claude');
     mkdirSync(join(config, 'plugins'), { recursive: true });
     if (installed) writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify(installed));
     const shim = join(tmp, 'shim.mjs');
-    writeFileSync(shim, buildTickShim(fallbackRoot));
-    const res = spawnSync(process.execPath, [shim, 'tick'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_CONFIG_DIR: config } });
-    return JSON.parse(res.stdout);
+    writeFileSync(shim, buildTickShim(fallbackRoot, join(tmp, 'logs')));
+    return spawnSync(process.execPath, [shim, 'tick'], { encoding: 'utf-8', env: { ...process.env, CLAUDE_CONFIG_DIR: config } });
   }
+  const runShim = (...a) => JSON.parse(spawnShim(...a).stdout);
 
   it('runs the currently installed version', () => {
     const current = fakeRoot('v2');
@@ -460,5 +472,13 @@ describe('tick shim', () => {
   it('falls back to the install-time path when the current one is missing or unreadable', () => {
     assert.equal(runShim(fakeRoot('v1'), { plugins: { 'codepresso@team': [{ installPath: join(tmp, 'deleted') }] } }).root, 'v1');
     assert.equal(runShim(fakeRoot('v1'), null).root, 'v1');
+  });
+  it('logs a failed load instead of failing silently', () => {
+    const res = spawnShim(join(tmp, 'deleted'), null);
+    assert.equal(res.status, 1);
+    const logs = readdirSync(join(tmp, 'logs'));
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /^pr-review-\d{4}-\d{2}-\d{2}\.log$/);
+    assert.match(readFileSync(join(tmp, 'logs', logs[0]), 'utf-8'), /tick shim could not load .*deleted/);
   });
 });

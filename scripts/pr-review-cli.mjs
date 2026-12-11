@@ -6,8 +6,8 @@
 //   context <pr>                 Incremental diff + my previous comments → files (JSON)
 //   file <owner/repo> <ref> <path>  Print one file at a ref (for surrounding code)
 //   post <pr> --sha <sha> --body-file <f> [--dry-run] | --no-comment   Post review comment + mark reviewed
-//   tick                         Scheduler entry: work-hours guard → poll → headless claude per PR
-//   install-schedule [--interval N] [--review-timeout N] / uninstall-schedule / status
+//   tick                         Scheduler entry: work-hours guard → poll → headless claude/omp per PR
+//   install-schedule [--agent claude|omp] [--interval N] [--review-timeout N] / uninstall-schedule / status
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir, platform } from 'node:os';
@@ -21,7 +21,8 @@ import {
   recordReviewed, isLockStale, lockStaleMinutes, DEFAULT_REVIEW_TIMEOUT_MINUTES, buildClaudeArgs, quoteWindowsArg,
   buildWindowsLauncher, buildSchtasksXml, buildSchtasksArgs,
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
-  VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickClaudePath, buildReviewPayload, TARGET_ENV, targetViolation,
+  VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
+  buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -36,6 +37,7 @@ const SHIM_PATH = join(BIN_DIR, 'pr-review-tick.mjs');
 const VBS_PATH = join(BIN_DIR, 'pr-review-tick.vbs');
 const TASK_XML_PATH = join(BIN_DIR, 'pr-review-task.xml');
 const IS_WINDOWS = platform() === 'win32';
+const OMP_EXTENSION = join(PLUGIN_ROOT, 'omp', 'pr-review-tools.ts');
 
 function out(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
@@ -345,6 +347,9 @@ function cmdPost(args) {
     return;
   }
   if (!bodyFile) fail('--body-file is required unless --no-comment', 2);
+  // Headless: the body is whatever file the reviewer names, so text planted in a diff could
+  // name ~/.aws/credentials and have it posted. Only the work dir holds review bodies.
+  if (process.env[TARGET_ENV] && !insideDir(WORK_ROOT, bodyFile)) block(`--body-file outside ${WORK_ROOT}: ${bodyFile}`);
   const body = readFileSync(bodyFile, 'utf-8').trim();
   if (!body) fail('review body is empty', 2);
 
@@ -394,7 +399,7 @@ function acquireLock(now, staleMinutes) {
   return take();
 }
 
-/** Kill the reviewer and everything it started (claude.cmd → node → subagents). */
+/** Kill the reviewer and everything it started (claude.cmd → node → subagents; omp → verifier omp). */
 function killTree(pid) {
   try {
     if (IS_WINDOWS) execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'pipe' });
@@ -402,24 +407,46 @@ function killTree(pid) {
   } catch { /* already gone */ }
 }
 
+/** How to start one headless review: the binary, its args, and extra env for the run. */
+function headlessCommand(cand, cfg) {
+  if (cfg.agent === 'omp') {
+    // The prompt (tool mapping + skill) goes in a file: too long for a command line through cmd.exe.
+    const promptFile = join(WORK_ROOT, 'prompts', `${cand.key.replace(/[/#]/g, '_')}.md`);
+    mkdirSync(dirname(promptFile), { recursive: true });
+    const skillText = readFileSync(join(PLUGIN_ROOT, 'skills', 'pr-review', 'SKILL.md'), 'utf-8');
+    writeFileSync(promptFile, buildOmpPrompt({ url: cand.url, skillText, workRoot: WORK_ROOT }));
+    const bin = cfg.ompPath || 'omp';
+    return {
+      bin,
+      args: buildOmpArgs({ promptFile, extensionPath: OMP_EXTENSION, model: cfg.model }),
+      env: { [OMP_ENV.role]: 'reviewer', [OMP_ENV.node]: process.execPath, [OMP_ENV.omp]: bin, [OMP_ENV.model]: cfg.model ?? '' },
+    };
+  }
+  return {
+    bin: cfg.claudePath || 'claude',
+    args: buildClaudeArgs(cand.url, { mode: cfg.mode, model: cfg.model, cliPath: CLI_PATH, pluginRoot: PLUGIN_ROOT }),
+    env: {},
+  };
+}
+
 /** One headless review, stopped after `reviewTimeoutMinutes` (default 10). */
 function runHeadlessReview(cand, cfg) {
-  const claude = cfg.claudePath || 'claude';
-  const args = buildClaudeArgs(cand.url, { mode: cfg.mode, model: cfg.model, cliPath: CLI_PATH });
-  const viaCmd = IS_WINDOWS && /\.(cmd|bat)$/i.test(claude);
-  const timeoutMs = (cfg.reviewTimeoutMinutes ?? DEFAULT_REVIEW_TIMEOUT_MINUTES) * 60_000;
+  const agent = cfg.agent === 'omp' ? 'omp' : 'claude';
   mkdirSync(WORK_ROOT, { recursive: true });
+  const { bin, args, env } = headlessCommand(cand, cfg);
+  const viaCmd = IS_WINDOWS && /\.(cmd|bat)$/i.test(bin);
+  const timeoutMs = (cfg.reviewTimeoutMinutes ?? DEFAULT_REVIEW_TIMEOUT_MINUTES) * 60_000;
   // Every CLI call the reviewer makes inherits this and is held to this one PR (see guardTarget).
   // detached on POSIX makes the child a process-group leader, so killTree can take its children too.
-  const opts = { cwd: WORK_ROOT, windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, [TARGET_ENV]: cand.key } };
+  const opts = { cwd: WORK_ROOT, windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env, [TARGET_ENV]: cand.key } };
   return new Promise((resolve) => {
     let child;
     try {
       child = viaCmd
-        ? spawn([claude, ...args].map(quoteWindowsArg).join(' '), { ...opts, shell: true })
-        : spawn(claude, args, opts);
+        ? spawn([bin, ...args].map(quoteWindowsArg).join(' '), { ...opts, shell: true })
+        : spawn(bin, args, opts);
     } catch (err) {
-      log(`claude spawn failed ${cand.key}: ${err.message}`);
+      log(`${agent} spawn failed ${cand.key}: ${err.message}`);
       resolve();
       return;
     }
@@ -435,7 +462,7 @@ function runHeadlessReview(cand, cfg) {
     child.on('close', (code) => {
       clearTimeout(timer);
       const status = timedOut ? `timeout after ${timeoutMs / 60_000} min` : `exit=${code}`;
-      log(`claude ${status} ${cand.key}\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}${spawnError ? `\nerror: ${spawnError.message}` : ''}`);
+      log(`${agent} ${status} ${cand.key}\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}${spawnError ? `\nerror: ${spawnError.message}` : ''}`);
       resolve();
     });
   });
@@ -484,11 +511,11 @@ function updateGlobalPrReview(patch) {
   writeFileSync(GLOBAL_CONFIG, JSON.stringify(cfg, null, 2));
 }
 
-function resolveClaudePath() {
+function resolveAgentPath(name) {
   try {
-    const found = execFileSync(IS_WINDOWS ? 'where' : 'which', ['claude'], { encoding: 'utf-8' })
+    const found = execFileSync(IS_WINDOWS ? 'where' : 'which', [name], { encoding: 'utf-8' })
       .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    return pickClaudePath(found, IS_WINDOWS);
+    return pickAgentPath(found, IS_WINDOWS);
   } catch {
     return null;
   }
@@ -502,12 +529,15 @@ function cmdInstallSchedule(args) {
   if (!Number.isInteger(reviewTimeout) || reviewTimeout < 1 || reviewTimeout > 60) fail('--review-timeout must be 1..60 minutes', 2);
 
   mkdirSync(BIN_DIR, { recursive: true });
-  writeFileSync(SHIM_PATH, buildTickShim(PLUGIN_ROOT));
+  writeFileSync(SHIM_PATH, buildTickShim(PLUGIN_ROOT, join(HOME_DIR, 'logs')));
 
-  const claudePath = cfg.claudePath || resolveClaudePath();
-  if (!claudePath) fail('claude CLI not found on PATH. Install it or set prReview.claudePath.', 3);
+  const agent = flag(args, '--agent') ?? cfg.agent ?? 'claude';
+  if (!['claude', 'omp'].includes(agent)) fail('--agent must be claude or omp', 2);
+  const pathKey = agent === 'omp' ? 'ompPath' : 'claudePath';
+  const agentPath = cfg[pathKey] || resolveAgentPath(agent);
+  if (!agentPath) fail(`${agent} CLI not found on PATH. Install it or set prReview.${pathKey}.`, 3);
   updateGlobalPrReview({
-    enabled: true, intervalMinutes: interval, reviewTimeoutMinutes: reviewTimeout, claudePath,
+    enabled: true, agent, intervalMinutes: interval, reviewTimeoutMinutes: reviewTimeout, [pathKey]: agentPath,
     activeSince: cfg.activeSince || new Date().toISOString(),
   });
 
@@ -532,7 +562,7 @@ function cmdInstallSchedule(args) {
     mkdirSync(join(HOME_DIR, 'logs'), { recursive: true });
     execFileSync('crontab', ['-'], { input: next });
   }
-  out({ installed: true, scheduler: IS_WINDOWS ? 'schtasks' : 'crontab', intervalMinutes: interval, reviewTimeoutMinutes: reviewTimeout, shim: SHIM_PATH, claudePath });
+  out({ installed: true, scheduler: IS_WINDOWS ? 'schtasks' : 'crontab', agent, intervalMinutes: interval, reviewTimeoutMinutes: reviewTimeout, shim: SHIM_PATH, [pathKey]: agentPath });
 }
 
 function cmdUninstallSchedule() {
