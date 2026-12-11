@@ -38,12 +38,21 @@ export function buildUpdateBranchLine(baseBranch, behindBy) {
   return `\`${baseBranch}\` 브랜치의 최신 커밋 ${behindBy}개가 이 PR에 반영되어 있지 않습니다. 해당 브랜치 최신화 부탁드립니다!`;
 }
 
+const UPDATE_BRANCH_LINE_RE = /^`[^`\n]+` 브랜치의 최신 커밋 \d+개가 이 PR에 반영되어 있지 않습니다\. 해당 브랜치 최신화 부탁드립니다![ \t]*$/gm;
+
 /**
- * Insert `line` right after the opening @-mention paragraph (or at the top when there is none),
- * unless the body already asks for a branch update.
+ * Make the branch-update request match `behindBy` at post time: drop any copy already in the
+ * body (the model's count may be stale), then add one when the PR is behind. `null` = unknown,
+ * so the body is left as written.
  */
+export function applyUpdateBranchLine(body, baseBranch, behindBy) {
+  if (behindBy === null || behindBy === undefined || Number.isNaN(behindBy)) return body;
+  const cleaned = body.replace(UPDATE_BRANCH_LINE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  return behindBy > 0 ? insertAfterMention(cleaned, buildUpdateBranchLine(baseBranch, behindBy)) : cleaned;
+}
+
+/** Insert `line` right after the opening @-mention paragraph (or at the top when there is none). */
 export function insertAfterMention(body, line) {
-  if (/최신화/.test(body)) return body;
   if (body.startsWith('@')) {
     const cut = body.indexOf('\n\n');
     if (cut === -1) return `${body}\n\n${line}`;
@@ -294,6 +303,23 @@ export function pickClaudePath(found, isWindows) {
   return found.find((p) => /\.exe$/i.test(p)) ?? found.find((p) => /\.cmd$/i.test(p)) ?? null;
 }
 
+/** Set by `tick` for the headless run: the only PR (`owner/repo#N`) its CLI calls may touch. */
+export const TARGET_ENV = 'CODEPRESSO_PR_REVIEW_TARGET';
+
+/**
+ * Text in a diff or comment can tell the model to read another repo and post it somewhere else.
+ * In a headless run `context`/`post` must stay on the target PR and `file` on its repo
+ * (`number` undefined = repo-only check). Returns why the call is refused, or null.
+ */
+export function targetViolation(target, { repo, number }) {
+  if (!target) return null;
+  const t = parsePrRef(target);
+  if (!t) return `${TARGET_ENV} is not a PR ref: ${target}`;
+  if (String(repo).toLowerCase() !== t.repo.toLowerCase()) return `this run may only use ${t.repo}, got ${repo}`;
+  if (number !== undefined && number !== t.number) return `this run may only use ${target}, got ${repo}#${number}`;
+  return null;
+}
+
 /** REST payload for a COMMENT review pinned to the reviewed SHA (not whatever the head is at post time). */
 export function buildReviewPayload(sha, body) {
   return { commit_id: sha, event: 'COMMENT', body };
@@ -307,9 +333,37 @@ export function buildWindowsLauncher(nodePath, shimPath) {
   return `CreateObject("WScript.Shell").Run """${q(nodePath)}"" ""${q(shimPath)}"" tick", 0, False\r\n`;
 }
 
-export function buildSchtasksArgs(vbsPath, intervalMinutes) {
-  return ['/Create', '/F', '/TN', TASK_NAME, '/SC', 'MINUTE', '/MO', String(intervalMinutes),
-    '/TR', `wscript.exe "${vbsPath}"`];
+/**
+ * Windows task as XML. `schtasks /SC MINUTE` cannot turn off "start only on AC power", so a
+ * laptop on battery would silently never tick. Write the result as UTF-16 LE with a BOM.
+ */
+export function buildSchtasksXml(vbsPath, intervalMinutes, startBoundary) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>codepresso PR follow-up review tick</Description></RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <StartBoundary>${esc(startBoundary)}</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition><Interval>PT${intervalMinutes}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+    </TimeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>wscript.exe</Command><Arguments>"${esc(vbsPath)}"</Arguments></Exec></Actions>
+</Task>
+`.replace(/\r?\n/g, '\r\n');
+}
+
+export function buildSchtasksArgs(xmlPath) {
+  return ['/Create', '/F', '/TN', TASK_NAME, '/XML', xmlPath];
 }
 
 /** POSIX: replace any previous codepresso line and append a fresh one. Work hours are enforced by `tick` itself. */

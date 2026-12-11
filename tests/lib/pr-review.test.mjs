@@ -7,7 +7,8 @@ import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
   commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
   isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
-  hasTeamRequest, pickClaudePath, buildReviewPayload,
+  hasTeamRequest, pickClaudePath, buildReviewPayload, applyUpdateBranchLine, targetViolation, TARGET_ENV,
+  buildSchtasksXml, buildSchtasksArgs,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -249,9 +250,57 @@ describe('branch update request', () => {
     const body = '@alice 님, 확인 부탁드립니다!\n\n## 🤖 리뷰\n\n내용';
     assert.equal(insertAfterMention(body, line), `@alice 님, 확인 부탁드립니다!\n\n${line}\n\n## 🤖 리뷰\n\n내용`);
   });
-  it('goes on top without a mention, and is never duplicated', () => {
+  it('goes on top without a mention', () => {
     assert.equal(insertAfterMention('## 🤖 리뷰', line), `${line}\n\n## 🤖 리뷰`);
-    const already = `@alice 님\n\n${line}\n\n## 🤖`;
-    assert.equal(insertAfterMention(already, line), already);
+  });
+  it('is added even when a finding mentions 최신화', () => {
+    const body = '@alice 님, 확인 부탁드립니다!\n\n## 🤖 리뷰\n\n1. 캐시 최신화 로직이 빠졌습니다.';
+    assert.equal(applyUpdateBranchLine(body, 'main', 3),
+      `@alice 님, 확인 부탁드립니다!\n\n${line}\n\n## 🤖 리뷰\n\n1. 캐시 최신화 로직이 빠졌습니다.`);
+  });
+  it('replaces a stale count and is never duplicated', () => {
+    const stale = `@alice 님\n\n${buildUpdateBranchLine('main', 1)}\n\n## 🤖`;
+    assert.equal(applyUpdateBranchLine(stale, 'main', 3), `@alice 님\n\n${line}\n\n## 🤖`);
+    assert.equal(applyUpdateBranchLine(applyUpdateBranchLine(stale, 'main', 3), 'main', 3), `@alice 님\n\n${line}\n\n## 🤖`);
+  });
+  it('drops the request once the branch is up to date, keeps the body when unknown', () => {
+    const stale = `@alice 님\n\n${line}\n\n## 🤖`;
+    assert.equal(applyUpdateBranchLine(stale, 'main', 0), '@alice 님\n\n## 🤖');
+    assert.equal(applyUpdateBranchLine(stale, 'main', null), stale);
+  });
+});
+
+describe('headless target guard', () => {
+  const target = 'acme/app#7';
+  it('allows anything outside a headless run', () => {
+    assert.equal(targetViolation(undefined, { repo: 'other/x', number: 1 }), null);
+  });
+  it('allows the target PR and files from its repo', () => {
+    assert.equal(targetViolation(target, { repo: 'acme/app', number: 7 }), null);
+    assert.equal(targetViolation(target, { repo: 'Acme/App', number: 7 }), null);
+    assert.equal(targetViolation(target, { repo: 'acme/app' }), null);
+  });
+  it('refuses another PR, another repo, or a malformed target', () => {
+    assert.match(targetViolation(target, { repo: 'acme/app', number: 8 }), /acme\/app#7/);
+    assert.match(targetViolation(target, { repo: 'acme/secret' }), /acme\/app/);
+    assert.match(targetViolation(target, { repo: 'evil/public', number: 1 }), /acme\/app/);
+    assert.match(targetViolation('garbage', { repo: 'acme/app', number: 7 }), new RegExp(TARGET_ENV));
+  });
+});
+
+describe('Windows task XML', () => {
+  const xml = buildSchtasksXml('C:\\Users\\u & v\\.codepresso\\bin\\pr-review-tick.vbs', 10, '2026-12-11T09:00:00');
+  it('keeps ticking on battery', () => {
+    assert.match(xml, /<DisallowStartIfOnBatteries>false</);
+    assert.match(xml, /<StopIfGoingOnBatteries>false</);
+  });
+  it('repeats every interval and escapes the launcher path', () => {
+    assert.match(xml, /<Interval>PT10M<\/Interval>/);
+    assert.match(xml, /<StartBoundary>2026-12-11T09:00:00<\/StartBoundary>/);
+    assert.match(xml, /<Arguments>"C:\\Users\\u &amp; v\\\.codepresso\\bin\\pr-review-tick\.vbs"<\/Arguments>/);
+    assert.ok(!/[^\r]\n/.test(xml), 'CRLF line endings');
+  });
+  it('registers from the XML file', () => {
+    assert.deepEqual(buildSchtasksArgs('C:\\t.xml'), ['/Create', '/F', '/TN', TASK_NAME, '/XML', 'C:\\t.xml']);
   });
 });

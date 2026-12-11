@@ -18,9 +18,9 @@ import {
   parsePrRef, prKey, buildMarker, extractMarkerSha, isWithinWorkHours, evaluatePr,
   latestViewerActivity, commitsAfter,
   buildSearchQueries, SEARCH_GRAPHQL, PR_GRAPHQL, loadState, saveState, recordAttempt,
-  recordReviewed, isLockStale, buildClaudeArgs, buildWindowsLauncher, buildSchtasksArgs,
-  buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, buildUpdateBranchLine, insertAfterMention,
-  VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickClaudePath, buildReviewPayload,
+  recordReviewed, isLockStale, buildClaudeArgs, buildWindowsLauncher, buildSchtasksXml, buildSchtasksArgs,
+  buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
+  VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickClaudePath, buildReviewPayload, TARGET_ENV, targetViolation,
 } from './lib/pr-review.mjs';
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,6 +32,7 @@ const GLOBAL_CONFIG = join(HOME_DIR, 'config.json');
 const BIN_DIR = join(HOME_DIR, 'bin');
 const SHIM_PATH = join(BIN_DIR, 'pr-review-tick.mjs');
 const VBS_PATH = join(BIN_DIR, 'pr-review-tick.vbs');
+const TASK_XML_PATH = join(BIN_DIR, 'pr-review-task.xml');
 const IS_WINDOWS = platform() === 'win32';
 const REVIEW_TIMEOUT_MS = 20 * 60_000;
 
@@ -77,6 +78,15 @@ function graphql(query, vars) {
     args.push(typeof v === 'number' ? '-F' : '-f', `${k}=${v}`);
   }
   return JSON.parse(gh(args)).data;
+}
+
+/** Headless runs only: refuse a repo/PR other than the one `tick` started this run for. */
+function guardTarget(repo, number) {
+  const why = targetViolation(process.env[TARGET_ENV], { repo, number });
+  if (why) {
+    log(`blocked: ${why}`);
+    fail(`blocked: ${why}`, 4);
+  }
 }
 
 function workDir(repo, number, sha) {
@@ -145,6 +155,7 @@ function fetchPr(ref) {
 function cmdContext(args) {
   const ref = parsePrRef(args[0]);
   if (!ref) fail('usage: context <pr-url | owner/repo#N>', 2);
+  guardTarget(ref.repo, ref.number);
   const cfg = reviewConfig();
   const { viewer, pr } = fetchPr(ref);
   const headSha = pr.headRefOid;
@@ -241,6 +252,7 @@ function cmdContext(args) {
 function cmdFile(args) {
   const [repo, ref, path] = args;
   if (!repo || !ref || !path) fail('usage: file <owner/repo> <ref> <path>', 2);
+  guardTarget(repo);
   const safe = path.split('/').map(encodeURIComponent).join('/');
   process.stdout.write(gh(['api', `repos/${repo}/contents/${safe}?ref=${encodeURIComponent(ref)}`,
     '-H', 'Accept: application/vnd.github.raw']));
@@ -253,6 +265,7 @@ function cmdPost(args) {
   const sha = flag(args, '--sha');
   const bodyFile = flag(args, '--body-file');
   if (!ref || !sha) fail('usage: post <pr> --sha <headSha> (--body-file <file> [--dry-run] | --no-comment)', 2);
+  guardTarget(ref.repo, ref.number);
   const key = prKey(ref.repo, ref.number);
 
   // Nothing worth posting: only remember the SHA so the next tick does not review it again.
@@ -274,9 +287,8 @@ function cmdPost(args) {
   let tagged = author && !body.startsWith(`@${author}`)
     ? `@${author} 님, 수정 커밋 리뷰 코멘트 남겨 드립니다. 확인 부탁드립니다!\n\n${body}`
     : body;
-  // Same for the branch-update request: checked again at post time, the target branch may have moved.
-  const behind = behindBy(ref.repo, view.baseRefName, sha);
-  if (behind > 0) tagged = insertAfterMention(tagged, buildUpdateBranchLine(view.baseRefName, behind));
+  // The branch-update request is owned here, with the count at post time: the target branch may have moved.
+  tagged = applyUpdateBranchLine(tagged, view.baseRefName, behindBy(ref.repo, view.baseRefName, sha));
   const final =`${tagged}\n\n${buildMarker(sha)}\n`;
   if (args.includes('--dry-run')) {
     out({ posted: false, dryRun: true, body: final });
@@ -318,9 +330,11 @@ function runHeadlessReview(cand, cfg) {
   const args = buildClaudeArgs(cand.url, { mode: cfg.mode, model: cfg.model });
   const viaCmd = IS_WINDOWS && /\.(cmd|bat)$/i.test(claude);
   mkdirSync(WORK_ROOT, { recursive: true });
+  // Every CLI call the reviewer makes inherits this and is held to this one PR (see guardTarget).
+  const opts = { cwd: WORK_ROOT, encoding: 'utf-8', timeout: REVIEW_TIMEOUT_MS, windowsHide: true, env: { ...process.env, [TARGET_ENV]: cand.key } };
   const res = viaCmd
-    ? spawnSync([claude, ...args].map(quoteForCmd).join(' '), { cwd: WORK_ROOT, shell: true, encoding: 'utf-8', timeout: REVIEW_TIMEOUT_MS, windowsHide: true })
-    : spawnSync(claude, args, { cwd: WORK_ROOT, encoding: 'utf-8', timeout: REVIEW_TIMEOUT_MS, windowsHide: true });
+    ? spawnSync([claude, ...args].map(quoteForCmd).join(' '), { ...opts, shell: true })
+    : spawnSync(claude, args, opts);
   const tail = (s) => String(s || '').slice(-2000);
   log(`claude exit=${res.status} ${cand.key}\n--- stdout ---\n${tail(res.stdout)}\n--- stderr ---\n${tail(res.stderr)}${res.error ? `\nerror: ${res.error.message}` : ''}`);
 }
@@ -387,7 +401,12 @@ function cmdInstallSchedule(args) {
 
   if (IS_WINDOWS) {
     writeFileSync(VBS_PATH, buildWindowsLauncher(process.execPath, SHIM_PATH));
-    execFileSync('schtasks', buildSchtasksArgs(VBS_PATH, interval), { stdio: 'pipe' });
+    // StartBoundary is local wall-clock time without a zone, as Task Scheduler writes it.
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    const start = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:00`;
+    writeFileSync(TASK_XML_PATH, `﻿${buildSchtasksXml(VBS_PATH, interval, start)}`, 'utf16le');
+    execFileSync('schtasks', buildSchtasksArgs(TASK_XML_PATH), { stdio: 'pipe' });
   } else {
     let existing = '';
     try { existing = execFileSync('crontab', ['-l'], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }); } catch { /* no crontab yet */ }
@@ -408,6 +427,7 @@ function cmdUninstallSchedule() {
   if (IS_WINDOWS) {
     try { execFileSync('schtasks', ['/Delete', '/F', '/TN', TASK_NAME], { stdio: 'pipe' }); } catch { /* not installed */ }
     rmSync(VBS_PATH, { force: true });
+    rmSync(TASK_XML_PATH, { force: true });
   } else {
     let existing = '';
     try { existing = execFileSync('crontab', ['-l'], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }); } catch { /* none */ }

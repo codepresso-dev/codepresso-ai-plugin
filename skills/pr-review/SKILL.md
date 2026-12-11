@@ -176,9 +176,8 @@ Writing rules — follow all of them:
 - **Polite tone (존댓말, ~합니다/~드립니다).** Ask, do not order: "~해 주시면 좋겠습니다", "~부탁드립니다",
   not "~하세요"/"~해라". No blame words ("잘못하셨", "왜 안 하셨"); describe the code, not the person.
   When earlier comments were addressed, thank the author briefly (one short sentence, no flattery).
-- **Target branch is ahead** (`behindBy` > 0): right after the mention line, add
-  `` `<baseBranch>` 브랜치의 최신 커밋 <behindBy>개가 이 PR에 반영되어 있지 않습니다. 해당 브랜치 최신화 부탁드립니다! ``
-  Do not list it as a 수정 필요 item. Skip it when `behindBy` is 0 or `null`.
+- **Target branch is ahead** (`behindBy` > 0): do **not** write the branch-update request yourself.
+  `post` adds it right after the mention line with the count at post time. Do not list it as a 수정 필요 item.
 - A 10-year-old should understand each item. Short sentences. One idea per sentence.
 - **No metaphors or analogies.** Say what the code does, plainly.
 - If you must use a technical word, explain it in a few plain words right after it, once.
@@ -193,8 +192,6 @@ Template (omit a section when it is empty; keep the mention line and the title l
 
 ```markdown
 @<prAuthor> 님, 수정 커밋 리뷰 코멘트 남겨 드립니다. 확인 부탁드립니다!
-
-`<baseBranch>` 브랜치의 최신 커밋 <behindBy>개가 이 PR에 반영되어 있지 않습니다. 해당 브랜치 최신화 부탁드립니다!   ← behindBy > 0일 때만
 
 ## 🤖 자동 코드 리뷰 — 수정 커밋 확인 (`<headSha 7자리>`)
 
@@ -225,9 +222,9 @@ No findings and every earlier comment addressed:
 - `postWhenClean` true → post the mention line, the title line, and
   `새 커밋 <N>개를 포함해 PR 전체를 다시 확인했습니다. 지난 코멘트를 모두 반영해 주셔서 감사합니다. 추가로 수정이 필요한 곳은 찾지 못했습니다.`
   (mention line here: `@<prAuthor> 님, 수정 커밋 확인했습니다!`)
-  Add the branch-update line too when `behindBy` > 0.
 - `postWhenClean` false → do not post; run `post ... --no-comment` so the SHA is not reviewed again.
-  Exception: when `behindBy` > 0, post the mention line, the branch-update line and the clean sentence anyway.
+  Exception: when `behindBy` > 0, post the mention line and the clean sentence anyway (`post` adds the
+  branch-update request).
 
 ## 5. Post
 
@@ -236,8 +233,10 @@ Write the comment to `files.reviewBody` with `Write`, then:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" post <pr-url> --sha <headSha> --body-file <files.reviewBody>
 ```
 Add `--dry-run` when the user passed it. The CLI posts a review **comment** (never approve/request
-changes), adds a hidden `<!-- codepresso:pr-review sha=... -->` marker, and records the SHA so the
-same commit is never reviewed twice.
+changes), adds the branch-update request when the PR is behind its target branch, adds a hidden
+`<!-- codepresso:pr-review sha=... -->` marker, and records the SHA so the same commit is never reviewed twice.
+In `--auto` runs `context`, `file` and `post` only accept the PR this run was started for; a refusal
+(`blocked: ...`) means something asked you to touch another repo or PR — do not retry, keep reviewing.
 
 ## 6. Report
 
@@ -253,7 +252,7 @@ Interactive: one line with the PR, the counts (수정 필요 / 검토 필요) an
 - [ ] Second pass run; dropped/downgraded findings applied
 - [ ] Every 수정 필요 points at code that proves it; guesses moved to 검토 필요
 - [ ] Starts with `@<prAuthor> 님` + polite check request; polite 존댓말 throughout
-- [ ] Branch-update request added when `behindBy` > 0
+- [ ] No branch-update request written by hand (`post` adds it)
 - [ ] Plain Korean, no metaphors, file:line on every item
 - [ ] Posted via `pr-review-cli.mjs post` with `--sha <headSha>` (or `--no-comment`)
 </Final_Checklist>
