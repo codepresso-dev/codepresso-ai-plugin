@@ -130,7 +130,11 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
   if (pr.author?.login === viewer) return skip('own-pr');
   if (opts.repos?.length && !opts.repos.includes(repo)) return skip('repo-not-allowed');
 
-  const requested = (pr.reviewRequests?.nodes ?? []).some((n) => n?.requestedReviewer?.login === viewer);
+  // A team request counts when I am on that team (`opts.viewerTeams` = combinedSlug list).
+  const requested = (pr.reviewRequests?.nodes ?? []).some((n) => {
+    const r = n?.requestedReviewer;
+    return r?.login === viewer || (r?.combinedSlug && (opts.viewerTeams ?? []).includes(r.combinedSlug));
+  });
   const reviewed = (pr.reviews?.nodes ?? []).some((r) => r?.author?.login === viewer);
   if (!requested && !reviewed) return skip('not-reviewer');
 
@@ -143,7 +147,8 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
   const headSha = pr.headRefOid;
   const entry = state?.prs?.[key];
   if (entry?.reviewedSha === headSha || hasMarkerFor(pr, viewer, headSha)) return skip('already-reviewed');
-  if ((entry?.attempts?.[headSha] ?? 0) >= (opts.maxAttempts ?? 2)) return skip('gave-up');
+  // `context` runs inside an attempt `tick` already counted, so it must not count it against itself.
+  if (!opts.ignoreAttempts && (entry?.attempts?.[headSha] ?? 0) >= (opts.maxAttempts ?? 2)) return skip('gave-up');
 
   const newest = Math.max(...newCommits.map((c) => Date.parse(c.committedDate) || 0));
   // Set at install time so the first tick does not flood old PRs with reviews.
@@ -178,7 +183,7 @@ const PR_FIELDS = `
   number url title isDraft state headRefOid
   repository { nameWithOwner }
   author { login }
-  reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
+  reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
   reviews(last: 50) { nodes { author { login } submittedAt state body commit { oid } } }
   comments(last: 50) { nodes { author { login } createdAt body } }
   commits(last: 100) { nodes { commit { oid committedDate } } }`;
@@ -196,6 +201,17 @@ query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
 }`;
+
+/** Teams I belong to, as `org/slug` (matches `Team.combinedSlug` in review requests). Needs `read:org`. */
+export const VIEWER_TEAMS_GRAPHQL = `
+query($login: String!) {
+  viewer { organizations(first: 100) { nodes { teams(first: 100, userLogins: [$login]) { nodes { combinedSlug } } } } }
+}`;
+
+/** True when any PR asks a team (not a person) for review, so team membership must be looked up. */
+export function hasTeamRequest(prs) {
+  return prs.some((pr) => (pr?.reviewRequests?.nodes ?? []).some((n) => n?.requestedReviewer?.combinedSlug));
+}
 
 // --- State file -----------------------------------------------------------
 
@@ -266,6 +282,21 @@ export function buildClaudeArgs(url, { mode = 'simple', model = null } = {}) {
   const args = ['-p', `/codepresso:pr-review ${url} --auto`, '--allowedTools', ...buildAllowedTools(mode)];
   if (model) args.push('--model', model);
   return args;
+}
+
+/**
+ * Pick the claude binary from `where`/`which` output. On Windows npm installs list an
+ * extensionless sh script first (`...\npm\claude`), which spawnSync cannot start (ENOENT),
+ * so prefer .exe, then .cmd, and never return an extensionless path.
+ */
+export function pickClaudePath(found, isWindows) {
+  if (!isWindows) return found[0] ?? null;
+  return found.find((p) => /\.exe$/i.test(p)) ?? found.find((p) => /\.cmd$/i.test(p)) ?? null;
+}
+
+/** REST payload for a COMMENT review pinned to the reviewed SHA (not whatever the head is at post time). */
+export function buildReviewPayload(sha, body) {
+  return { commit_id: sha, event: 'COMMENT', body };
 }
 
 // --- OS scheduler ----------------------------------------------------------

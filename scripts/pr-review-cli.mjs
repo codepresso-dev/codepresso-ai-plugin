@@ -20,6 +20,7 @@ import {
   buildSearchQueries, SEARCH_GRAPHQL, PR_GRAPHQL, loadState, saveState, recordAttempt,
   recordReviewed, isLockStale, buildClaudeArgs, buildWindowsLauncher, buildSchtasksArgs,
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, buildUpdateBranchLine, insertAfterMention,
+  VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickClaudePath, buildReviewPayload,
 } from './lib/pr-review.mjs';
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -86,6 +87,18 @@ function workDir(repo, number, sha) {
 
 // --- poll ------------------------------------------------------------------
 
+/** My teams, looked up only when some PR asks a team for review (keeps a normal tick at 2 calls). */
+function viewerTeams(prs, viewer) {
+  if (!hasTeamRequest(prs)) return [];
+  try {
+    const data = graphql(VIEWER_TEAMS_GRAPHQL, { login: viewer });
+    return (data.viewer.organizations?.nodes ?? []).flatMap((o) => (o?.teams?.nodes ?? []).map((t) => t.combinedSlug));
+  } catch (err) {
+    log(`team lookup failed (needs read:org): ${err.message}`);
+    return [];
+  }
+}
+
 function pollCandidates(cfg, now = new Date()) {
   const state = loadState(STATE_FILE);
   const seen = new Map();
@@ -97,7 +110,9 @@ function pollCandidates(cfg, now = new Date()) {
       if (pr?.number) seen.set(prKey(pr.repository.nameWithOwner, pr.number), pr);
     }
   }
-  const results = [...seen.values()].map((pr) => evaluatePr(pr, viewer, state, now, cfg));
+  const prs = [...seen.values()];
+  const teams = viewerTeams(prs, viewer);
+  const results = prs.map((pr) => evaluatePr(pr, viewer, state, now, { ...cfg, viewerTeams: teams }));
   return { viewer, results };
 }
 
@@ -135,7 +150,8 @@ function cmdContext(args) {
   const headSha = pr.headRefOid;
   // Manual runs may target any PR, so the base is derived directly instead of via evaluatePr's gates.
   const activity = latestViewerActivity(pr, viewer);
-  const ev = evaluatePr(pr, viewer, loadState(STATE_FILE), new Date(), cfg);
+  const ev = evaluatePr(pr, viewer, loadState(STATE_FILE), new Date(),
+    { ...cfg, viewerTeams: viewerTeams([pr], viewer), ignoreAttempts: true });
   ev.baseSha = activity?.commitOid ?? null;
   ev.newCommits = activity ? commitsAfter(pr, activity) : (pr.commits?.nodes ?? []).map((n) => n.commit);
   const dir = workDir(ref.repo, ref.number, headSha);
@@ -266,9 +282,11 @@ function cmdPost(args) {
     out({ posted: false, dryRun: true, body: final });
     return;
   }
-  const tmp = `${bodyFile}.final.md`;
-  writeFileSync(tmp, final);
-  gh(['pr', 'review', String(ref.number), '-R', ref.repo, '--comment', '--body-file', tmp]);
+  // REST with commit_id, not `gh pr review`: that pins the review to the head at post time, so a
+  // commit pushed while the review ran would count as reviewed and the next tick would skip it.
+  const tmp = `${bodyFile}.final.json`;
+  writeFileSync(tmp, JSON.stringify(buildReviewPayload(sha, final)));
+  gh(['api', '-X', 'POST', `repos/${ref.repo}/pulls/${ref.number}/reviews`, '--input', tmp]);
 
   const state = loadState(STATE_FILE);
   recordReviewed(state, key, sha);
@@ -349,8 +367,7 @@ function resolveClaudePath() {
   try {
     const found = execFileSync(IS_WINDOWS ? 'where' : 'which', ['claude'], { encoding: 'utf-8' })
       .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    // Prefer a real executable over a .cmd shim on Windows.
-    return found.find((p) => /\.exe$/i.test(p)) ?? found[0] ?? null;
+    return pickClaudePath(found, IS_WINDOWS);
   } catch {
     return null;
   }

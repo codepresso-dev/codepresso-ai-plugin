@@ -7,6 +7,7 @@ import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
   commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
   isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
+  hasTeamRequest, pickClaudePath, buildReviewPayload,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -118,6 +119,19 @@ describe('evaluatePr', () => {
     assert.equal(evaluatePr(requestedNoComment, ME, { prs: {} }, NOW, opts).reason, 'no-comment');
   });
 
+  it('counts a review request to a team I am on', () => {
+    const teamRequested = makePr({
+      reviews: { nodes: [] },
+      reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: 'acme/backend' } }] },
+      comments: { nodes: [{ author: { login: ME }, createdAt: '2026-12-09T01:00:00Z', body: 'please fix' }] },
+    });
+    assert.equal(hasTeamRequest([teamRequested]), true);
+    assert.equal(hasTeamRequest([makePr()]), false);
+    assert.equal(evaluatePr(teamRequested, ME, { prs: {} }, NOW, { ...opts, viewerTeams: ['acme/backend'] }).eligible, true);
+    assert.equal(evaluatePr(teamRequested, ME, { prs: {} }, NOW, { ...opts, viewerTeams: ['acme/frontend'] }).reason, 'not-reviewer');
+    assert.equal(evaluatePr(teamRequested, ME, { prs: {} }, NOW, opts).reason, 'not-reviewer');
+  });
+
   it('skips when nothing was pushed after my comment', () => {
     const pr = makePr({ reviews: { nodes: [{ author: { login: ME }, submittedAt: '2026-12-09T03:00:00Z', state: 'COMMENTED', commit: { oid: 'ccc3333' } }] } });
     assert.equal(evaluatePr(pr, ME, { prs: {} }, NOW, opts).reason, 'no-new-commits');
@@ -134,6 +148,19 @@ describe('evaluatePr', () => {
     const marked = makePr({ comments: { nodes: [{ author: { login: ME }, createdAt: '2026-12-09T00:10:00Z', body: buildMarker('ccc3333') }] } });
     assert.equal(evaluatePr(marked, ME, { prs: {} }, NOW, opts).reason, 'already-reviewed');
     assert.equal(evaluatePr(makePr(), ME, { prs: { [key]: { attempts: { ccc3333: 2 } } } }, NOW, opts).reason, 'gave-up');
+  });
+
+  it('lets the attempt tick just counted run (context ignores attempts)', () => {
+    // tick: poll sees 1 failed attempt → still eligible → records the 2nd → context re-evaluates.
+    const state = { prs: {} };
+    recordAttempt(state, 'acme/app#7', 'ccc3333', NOW);
+    assert.equal(evaluatePr(makePr(), ME, state, NOW, opts).eligible, true);
+    recordAttempt(state, 'acme/app#7', 'ccc3333', NOW);
+    assert.equal(evaluatePr(makePr(), ME, state, NOW, opts).reason, 'gave-up');
+    assert.equal(evaluatePr(makePr(), ME, state, NOW, { ...opts, ignoreAttempts: true }).eligible, true);
+    // maxAttempts 1: the only attempt must still be able to post.
+    const once = recordAttempt({ prs: {} }, 'acme/app#7', 'ccc3333', NOW);
+    assert.equal(evaluatePr(makePr(), ME, once, NOW, { ...opts, maxAttempts: 1, ignoreAttempts: true }).eligible, true);
   });
 
   it('ignores backlog older than activeSince', () => {
@@ -191,6 +218,19 @@ describe('lock / scheduler helpers', () => {
     assert.equal(lines[0], '0 1 * * * backup');
     assert.match(lines[1], new RegExp(`^\\*/5 .*# ${TASK_NAME}$`));
     assert.equal(removeFromCrontab(twice), '0 1 * * * backup\n');
+  });
+
+  it('picks a claude binary Windows can spawn', () => {
+    const npm = ['C:\\Users\\u\\AppData\\Roaming\\npm\\claude', 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd'];
+    assert.equal(pickClaudePath(npm, true), npm[1]);
+    assert.equal(pickClaudePath([...npm, 'C:\\bin\\claude.exe'], true), 'C:\\bin\\claude.exe');
+    assert.equal(pickClaudePath([npm[0]], true), null);
+    assert.equal(pickClaudePath(['/usr/local/bin/claude'], false), '/usr/local/bin/claude');
+    assert.equal(pickClaudePath([], false), null);
+  });
+
+  it('pins the posted review to the reviewed SHA', () => {
+    assert.deepEqual(buildReviewPayload('ccc3333', 'body'), { commit_id: 'ccc3333', event: 'COMMENT', body: 'body' });
   });
 
   it('builds a hidden-window Windows launcher', () => {
