@@ -54,14 +54,18 @@ export function resolveUser(identity, rows) {
   return matches ? { user } : { error: 'IDENTITY_MISMATCH', users: [user] };
 }
 
-// --before accepts HH:MM, HH:MM:SS or a full KST timestamp. A bare time takes its date from `refEpochMs`.
-export function parseBefore(text, refEpochMs) {
+// --before accepts HH:MM, HH:MM:SS or a full KST timestamp. A bare time takes its date from `refEpochMs`
+// (the session start). When the session ended on a later day (`endEpochMs`), a bare time earlier than the
+// start belongs to that later day.
+export function parseBefore(text, refEpochMs, endEpochMs = null) {
   const s = String(text ?? '').trim();
   if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(s)) return parseKst(s.length === 16 ? `${s}:00` : s);
   const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
   if (!m || refEpochMs == null) throw new Error('--before must be HH:MM[:SS] or YYYY-MM-DD HH:MM[:SS] (KST)');
   const day = formatKstDate(refEpochMs);
-  return parseKst(`${day} ${m[1].padStart(2, '0')}:${m[2]}:${m[3] ?? '00'}`);
+  const at = parseKst(`${day} ${m[1].padStart(2, '0')}:${m[2]}:${m[3] ?? '00'}`);
+  const crossedMidnight = endEpochMs != null && formatKstDate(endEpochMs) > day;
+  return at < refEpochMs && crossedMidnight ? at + 24 * 3600 * 1000 : at;
 }
 
 function formatKstDate(epochMs) {
@@ -96,7 +100,7 @@ export function summarizeFinal(tasks) {
 const SOURCE_KO = { run: '실행', coderun: '실행 요청', submit: '제출', saved: '자동 저장' };
 
 const TYPE_KO = {
-  CODE: '코드', CODE_WITHOUT_RUN: '코드', MULTI_FILE_CODE: '코드(멀티 파일)', EMBED: '실습',
+  CODE: '코드', CODE_WITHOUT_RUN: '코드', ACTIVITY_CODE: '코드', MULTI_FILE_CODE: '코드(멀티 파일)', EMBED: '실습',
   MULTIPLE_CHOICE: '객관식', SHORT_QA: '단답형', DESCRIPTIVE_QA: '서술형',
   INSTRUCTION_MULTIPLE_CHOICE: '객관식', INSTRUCTION_SHORT_QA: '단답형', INSTRUCTION_DESCRIPTIVE_QA: '서술형',
 };
@@ -142,18 +146,16 @@ export function buildHistoryChat({ envLabel = 'Live', user, session, task, versi
   ];
   if (window.beforeMs != null) lines.push(`• 구간: ${formatKst(window.beforeMs - window.minutes * 60000, { date: false })} ~ ${formatKst(window.beforeMs, { date: false })} (${window.minutes}분)`);
   const shown = versions.filter((v) => inWindow(v.at, window));
+  const showLines = countsLines(task.type);
   if (shown.length === 0) {
     lines.push('• 해당 구간의 기록이 없습니다');
   } else {
-    if (minLines != null) {
-      const hits = shown.filter((v) => v.lines != null && v.lines >= minLines);
-      lines.push(`• ${minLines}줄 이상: ${hits.length}건`);
+    if (showLines && minLines != null) {
+      lines.push(`• ${minLines}줄 이상: ${shown.filter((v) => meetsMinLines(v, minLines)).length}건`);
     }
     lines.push('');
-    // Line counts mean something only for single-file code; lab and multi-file answers live in S3.
-    const showLines = SINGLE_FILE_CODE.has(task.type);
     for (const v of shown) {
-      const mark = minLines != null && v.lines >= minLines ? ' ✅' : '';
+      const mark = showLines && meetsMinLines(v, minLines) ? ' ✅' : '';
       const size = showLines ? ` — ${v.lines ?? '-'}줄` : '';
       lines.push(`• ${formatKst(v.at, { date: false })} ${sourceText(v.source)} \`${v.id}\`${size}${mark}`);
     }
@@ -161,15 +163,26 @@ export function buildHistoryChat({ envLabel = 'Live', user, session, task, versi
   if (s3) {
     lines.push('', '*S3 현재 상태*');
     for (const f of s3.folders) {
+      const skipped = f.excluded ? ` (의존성 파일 ${f.excluded.toLocaleString('en-US')}개 제외)` : '';
       lines.push(f.files === 0
-        ? `• ${folderText(f.folder)}: 없음`
-        : `• ${folderText(f.folder)}: 파일 ${f.files}개, ${f.bytes.toLocaleString('en-US')}바이트, 마지막 ${formatKst(f.lastModified, { date: false })}`);
+        ? `• ${folderText(f.folder)}: 없음${skipped}`
+        : `• ${folderText(f.folder)}: 파일 ${f.files}개, ${f.bytes.toLocaleString('en-US')}바이트, 마지막 ${formatKst(f.lastModified, { date: false })}${skipped}`);
     }
   }
   return lines.join('\n');
 }
 
+// Line counts mean something only for single-file code; lab and multi-file answers live in S3,
+// and their submission_answer is not the code.
 const SINGLE_FILE_CODE = new Set(['CODE', 'CODE_WITHOUT_RUN', 'ACTIVITY_CODE']);
+
+export function countsLines(taskType) {
+  return SINGLE_FILE_CODE.has(taskType);
+}
+
+export function meetsMinLines(version, minLines) {
+  return minLines != null && version.lines != null && version.lines >= minLines;
+}
 
 // Folders shown in the S3 summary, in this order. `backup` is the lab workspace backup
 // (opt/backup/{uuid}/{assessmentId}/{taskId}/{taskId}/), refreshed about every 5 minutes during a lab.
@@ -189,15 +202,25 @@ export function parseS3Key(key, prefix) {
   return { folder: rest.slice(0, slash), relPath: rest.slice(slash + 1) };
 }
 
-// Current files per folder: count, total bytes, newest upload time.
+// Installed dependencies in a lab workspace: none written by the candidate. Other lab backups in the same
+// bucket hold tens of thousands of them, so they are left out of the summary and of downloads unless asked for.
+export const DEPENDENCY_DIRS = ['node_modules', '.venv', '__pycache__'];
+
+export function isDependencyPath(relPath) {
+  return relPath.split(/[\\/]/).some((seg) => DEPENDENCY_DIRS.includes(seg));
+}
+
+// Current files per folder: count, total bytes, newest upload time, and how many dependency files were left out.
 export function summarizeS3(objects, folders = S3_FOLDERS) {
   return folders.map((folder) => {
-    const list = objects.filter((o) => o.folder === folder);
+    const all = objects.filter((o) => o.folder === folder);
+    const list = all.filter((o) => !isDependencyPath(o.relPath));
     return {
       folder,
       files: list.length,
       bytes: list.reduce((sum, o) => sum + (o.size || 0), 0),
       lastModified: list.length ? Math.max(...list.map((o) => o.at)) : null,
+      excluded: all.length - list.length,
     };
   });
 }
