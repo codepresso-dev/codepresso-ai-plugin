@@ -15,7 +15,9 @@ The deterministic parts (which PRs need a review, diffs, posting, de-dup) live i
 <Use_When>
 - `/codepresso:pr-review <pr-url>` — review one PR now
 - `/codepresso:pr-review` with no URL — poll and review every PR that qualifies (works with `/loop 10m /codepresso:pr-review`)
-- The OS scheduler runs `claude -p "/codepresso:pr-review <url> --auto --cli "<path>""` (set up by `install-schedule`)
+- The OS scheduler runs `claude -p "/codepresso:pr-review <url> --auto --cli "<path>""` (set up by `install-schedule`).
+  With `prReview.agent: "omp"` it runs `omp -p` instead, with this skill in the prompt and a note that
+  maps each step onto the `pr_review_*` tools (`omp/pr-review-tools.ts`)
 </Use_When>
 
 <Do_Not_Use_When>
@@ -35,7 +37,8 @@ The deterministic parts (which PRs need a review, diffs, posting, de-dup) live i
   passes beyond the steps below.
 - `--cli "<path>"` — given with `--auto`. Run every CLI command below as `node "<path>" ...`, with
   exactly that path in place of `"${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs"`. Nothing else
-  is allowed to run, and only files under `~/.codepresso/pr-review/` can be read or written.
+  is allowed to run, and only files under this PR's work dir (`~/.codepresso/pr-review/work/<owner>_<repo>_<n>/`)
+  can be read or written.
 - `--dry-run` — do everything except posting; show the final comment to the user.
 </Flags>
 

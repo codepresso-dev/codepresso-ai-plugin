@@ -288,11 +288,14 @@ describe('prReview config', () => {
     assert.match(bad({ reviewTimeoutMinutes: 2.5 }).join(), /reviewTimeoutMinutes/);
     assert.match(bad({ settleMinutes: -1 }).join(), /settleMinutes/);
     assert.match(bad({ mode: 'fast' }).join(), /prReview.mode/);
+    assert.match(bad({ agent: 'codex' }).join(), /prReview.agent/);
+    assert.match(bad({ agent: 'omp', mode: 'workflow' }).join(), /needs Claude Code/);
     assert.match(bad({ workHours: { days: [7] } }).join(), /workHours.days/);
     assert.match(bad({ workHours: { start: '9am' } }).join(), /workHours.start/);
   });
 
   it('accepts the edges of each range', () => {
     assert.deepStrictEqual(validateConfig({ prReview: { intervalMinutes: 1, settleMinutes: 0, maxPerRun: 1, maxAttempts: 1, reviewTimeoutMinutes: 60 } }), []);
+    assert.deepStrictEqual(validateConfig({ prReview: { agent: 'omp', mode: 'simple' } }), []);
   });
 });

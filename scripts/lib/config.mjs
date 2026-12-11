@@ -106,7 +106,8 @@ const DEFAULT_CONFIG = {
   // Automatic PR reviewer (scripts/pr-review-cli.mjs). Flipped on by `pr-review-cli install-schedule`.
   prReview: {
     enabled: false,
-    mode: 'simple',               // 'simple' (one review + one verification pass) | 'workflow' (multi-agent Workflow)
+    agent: 'claude',              // 'claude' | 'omp' — which CLI runs the headless review (chosen at setup)
+    mode: 'simple',               // 'simple' (one review + one verification pass) | 'workflow' (multi-agent Workflow; claude only)
     intervalMinutes: 10,          // OS scheduler tick
     settleMinutes: 10,            // wait until the newest commit is this old (author may still be pushing)
     workHours: { days: [1, 2, 3, 4, 5], start: '09:00', end: '19:00' }, // local time, end exclusive
@@ -116,8 +117,9 @@ const DEFAULT_CONFIG = {
     postWhenClean: true,          // post a short "all addressed, nothing new" note when no findings survive
     repos: [],                    // optional allowlist of "owner/repo"; empty = every repo
     activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
-    claudePath: null,             // resolved at install-schedule time
-    model: null,                  // optional --model for the headless run
+    claudePath: null,             // resolved at install-schedule time (agent 'claude')
+    ompPath: null,                // resolved at install-schedule time (agent 'omp')
+    model: null,                 // optional --model for the headless run
   },
   excludePatterns: [
     '^/',                              // All slash commands (/help, /status, /commit, etc.)
@@ -388,6 +390,12 @@ export function validateConfig(config) {
     }
     if (pr.mode && !['simple', 'workflow'].includes(pr.mode)) {
       warnings.push(`prReview.mode "${pr.mode}" is not valid. Use: simple, workflow`);
+    }
+    if (pr.agent && !['claude', 'omp'].includes(pr.agent)) {
+      warnings.push(`prReview.agent "${pr.agent}" is not valid. Use: claude, omp`);
+    }
+    if (pr.agent === 'omp' && pr.mode === 'workflow') {
+      warnings.push('prReview.mode "workflow" needs Claude Code; with agent "omp" the review runs as simple');
     }
     // Ranges the CLI actually accepts: install-schedule takes 1..59 for the interval, a 0 for
     // maxPerRun/maxAttempts would mean no review ever runs.

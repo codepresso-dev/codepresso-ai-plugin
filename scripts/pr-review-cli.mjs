@@ -22,7 +22,7 @@ import {
   buildWindowsLauncher, buildSchtasksXml, buildSchtasksArgs,
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
-  buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir,
+  buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -142,8 +142,13 @@ function guardFileRepo(repo) {
   }
 }
 
+/** All work files of one PR. A headless run may read and write only this dir (see buildAllowedTools). */
+function prDir(repo, number) {
+  return join(WORK_ROOT, ...prWorkSubdir(repo, number).split('/'));
+}
+
 function workDir(repo, number, sha) {
-  const dir = join(WORK_ROOT, 'work', `${repo.replace('/', '_')}_${number}`, sha.slice(0, 12));
+  const dir = join(prDir(repo, number), sha.slice(0, 12));
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -347,9 +352,11 @@ function cmdPost(args) {
     return;
   }
   if (!bodyFile) fail('--body-file is required unless --no-comment', 2);
-  // Headless: the body is whatever file the reviewer names, so text planted in a diff could
-  // name ~/.aws/credentials and have it posted. Only the work dir holds review bodies.
-  if (process.env[TARGET_ENV] && !insideDir(WORK_ROOT, bodyFile)) block(`--body-file outside ${WORK_ROOT}: ${bodyFile}`);
+  // Headless: the body is whatever file the reviewer names, so text planted in a diff could name
+  // ~/.aws/credentials, or another PR's diff, and have it posted. Only this PR's dir holds its body.
+  // guardTarget above already tied `ref` to the run's target.
+  const ownDir = prDir(ref.repo, ref.number);
+  if (process.env[TARGET_ENV] && !insideDir(ownDir, bodyFile)) block(`--body-file outside ${ownDir}: ${bodyFile}`);
   const body = readFileSync(bodyFile, 'utf-8').trim();
   if (!body) fail('review body is empty', 2);
 
@@ -408,13 +415,13 @@ function killTree(pid) {
 }
 
 /** How to start one headless review: the binary, its args, and extra env for the run. */
-function headlessCommand(cand, cfg) {
+function headlessCommand(cand, cfg, dir) {
   if (cfg.agent === 'omp') {
     // The prompt (tool mapping + skill) goes in a file: too long for a command line through cmd.exe.
     const promptFile = join(WORK_ROOT, 'prompts', `${cand.key.replace(/[/#]/g, '_')}.md`);
     mkdirSync(dirname(promptFile), { recursive: true });
     const skillText = readFileSync(join(PLUGIN_ROOT, 'skills', 'pr-review', 'SKILL.md'), 'utf-8');
-    writeFileSync(promptFile, buildOmpPrompt({ url: cand.url, skillText, workRoot: WORK_ROOT }));
+    writeFileSync(promptFile, buildOmpPrompt({ url: cand.url, skillText, workRoot: dir }));
     const bin = cfg.ompPath || 'omp';
     return {
       bin,
@@ -424,7 +431,10 @@ function headlessCommand(cand, cfg) {
   }
   return {
     bin: cfg.claudePath || 'claude',
-    args: buildClaudeArgs(cand.url, { mode: cfg.mode, model: cfg.model, cliPath: CLI_PATH, pluginRoot: PLUGIN_ROOT }),
+    args: buildClaudeArgs(cand.url, {
+      mode: cfg.mode, model: cfg.model, cliPath: CLI_PATH, pluginRoot: PLUGIN_ROOT,
+      workSubdir: prWorkSubdir(cand.repo, cand.number),
+    }),
     env: {},
   };
 }
@@ -432,13 +442,15 @@ function headlessCommand(cand, cfg) {
 /** One headless review, stopped after `reviewTimeoutMinutes` (default 10). */
 function runHeadlessReview(cand, cfg) {
   const agent = cfg.agent === 'omp' ? 'omp' : 'claude';
-  mkdirSync(WORK_ROOT, { recursive: true });
-  const { bin, args, env } = headlessCommand(cand, cfg);
+  // The run's cwd is this PR's dir, so Grep/Glob (Claude) cannot reach other PRs' work files.
+  const dir = prDir(cand.repo, cand.number);
+  mkdirSync(dir, { recursive: true });
+  const { bin, args, env } = headlessCommand(cand, cfg, dir);
   const viaCmd = IS_WINDOWS && /\.(cmd|bat)$/i.test(bin);
   const timeoutMs = (cfg.reviewTimeoutMinutes ?? DEFAULT_REVIEW_TIMEOUT_MINUTES) * 60_000;
   // Every CLI call the reviewer makes inherits this and is held to this one PR (see guardTarget).
   // detached on POSIX makes the child a process-group leader, so killTree can take its children too.
-  const opts = { cwd: WORK_ROOT, windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env, [TARGET_ENV]: cand.key } };
+  const opts = { cwd: dir, windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env, [TARGET_ENV]: cand.key } };
   return new Promise((resolve) => {
     let child;
     try {

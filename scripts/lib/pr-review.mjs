@@ -14,6 +14,11 @@ export function prKey(repo, number) {
 }
 
 /** Parse a PR URL (`https://github.com/o/r/pull/12`) or `o/r#12` into { repo, number }. */
+/** One PR's work dir under the pr-review root, with forward slashes: `work/<owner>_<repo>_<n>`. */
+export function prWorkSubdir(repo, number) {
+  return `work/${repo.replace('/', '_')}_${number}`;
+}
+
 export function parsePrRef(ref) {
   const s = String(ref || '').trim();
   let m = s.match(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/);
@@ -329,17 +334,19 @@ export function lockStaleMinutes(cfg = {}) {
  * Tools the headless reviewer may use. Posting goes through the CLI, so no raw `gh` is allowed.
  * - Bash: only `node "<cliPath>" ...`. A loose `node *pr-review-cli.mjs*` would also match
  *   `node -e "<any code>" pr-review-cli.mjs`.
- * - Read/Edit: only the work dir (the run's cwd, so Grep/Glob work there without a rule).
- *   Plain `Read` would let text planted in a diff read ~/.aws or the gh token and post it.
+ * - Read/Edit: only this PR's work dir (`prWorkSubdir`, also the run's cwd, so Grep/Glob work
+ *   there without a rule). Plain `Read` would let text planted in a diff read ~/.aws or the gh
+ *   token and post it; the whole pr-review root would let it read another PR's diff (a private
+ *   repo the PR author cannot see) and post that, around the `guardFileRepo` check.
  *   File writes are matched by `Edit(path)` rules; Claude Code ignores `Write(path)` (it warns
  *   "not matched by file permission checks"), so the review body could not be written.
  *   Code in other repos is read through the CLI `file` command, which `guardFileRepo` checks.
  */
-export function buildAllowedTools(mode, cliPath) {
+export function buildAllowedTools(mode, cliPath, workSubdir) {
   const tools = [
     `Bash(node "${toSlashes(cliPath)}" *)`,
-    'Read(~/.codepresso/pr-review/**)',
-    'Edit(~/.codepresso/pr-review/**)',
+    `Read(~/.codepresso/pr-review/${workSubdir}/**)`,
+    `Edit(~/.codepresso/pr-review/${workSubdir}/**)`,
     'Agent',
   ];
   if (mode === 'workflow') tools.push('Workflow');
@@ -358,11 +365,11 @@ export function toSlashes(p) {
  * write under its cwd, and a planted `.claude/settings.local.json` there would widen the next run.
  * Without user settings the installed plugin is not enabled, so it is loaded with `--plugin-dir`.
  */
-export function buildClaudeArgs(url, { mode = 'simple', model = null, cliPath, pluginRoot } = {}) {
+export function buildClaudeArgs(url, { mode = 'simple', model = null, cliPath, pluginRoot, workSubdir } = {}) {
   const prompt = `/codepresso:pr-review ${url} --auto --cli "${toSlashes(cliPath)}"`;
   const args = ['-p', prompt, '--setting-sources', '', '--strict-mcp-config'];
   if (pluginRoot) args.push('--plugin-dir', pluginRoot);
-  args.push('--allowedTools', ...buildAllowedTools(mode, cliPath));
+  args.push('--allowedTools', ...buildAllowedTools(mode, cliPath, workSubdir));
   if (model) args.push('--model', model);
   return args;
 }

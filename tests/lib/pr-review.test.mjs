@@ -8,10 +8,10 @@ import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
   commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
   isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
-  hasTeamRequest, pickClaudePath, buildReviewPayload, applyUpdateBranchLine, targetViolation, TARGET_ENV,
+  hasTeamRequest, pickAgentPath, buildReviewPayload, applyUpdateBranchLine, targetViolation, TARGET_ENV,
   buildSchtasksXml, buildSchtasksArgs, hasMarkerFor, buildTickShim,
   headAt, pushedAt, wantsPushes, planIncremental, shaProblem, allowsRead, buildAllowedTools,
-  quoteWindowsArg, lockStaleMinutes,
+  quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -289,6 +289,7 @@ describe('lock / scheduler helpers', () => {
     assert.equal(simple.includes('Workflow'), false);
     assert.equal(buildClaudeArgs('u', { mode: 'workflow', model: 'opus', cliPath: cli }).includes('Workflow'), true);
     assert.deepEqual(buildClaudeArgs('u', { model: 'opus', cliPath: cli }).slice(-2), ['--model', 'opus']);
+    assert.ok(buildClaudeArgs('u', { cliPath: cli, workSubdir: 'work/a_b_1' }).includes('Read(~/.codepresso/pr-review/work/a_b_1/**)'));
   });
 
   it('loads no settings file in the headless run, and the plugin from its own dir', () => {
@@ -303,12 +304,14 @@ describe('lock / scheduler helpers', () => {
     assert.ok(args.indexOf('--plugin-dir') < args.indexOf('--allowedTools'), 'flags before the variadic --allowedTools');
   });
 
-  it('allows only the exact CLI and the work dir', () => {
-    const tools = buildAllowedTools('simple', '/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs');
+  it('allows only the exact CLI and this PR\'s work dir', () => {
+    const tools = buildAllowedTools('simple', '/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs', prWorkSubdir('acme/app', 7));
     assert.equal(tools[0], 'Bash(node "/home/u/.claude/plugins/cache/codepresso/scripts/pr-review-cli.mjs" *)');
-    assert.ok(tools.includes('Read(~/.codepresso/pr-review/**)'));
+    assert.ok(tools.includes('Read(~/.codepresso/pr-review/work/acme_app_7/**)'));
     // Claude Code matches file writes with Edit(path) rules only; Write(path) is ignored.
-    assert.ok(tools.includes('Edit(~/.codepresso/pr-review/**)'));
+    assert.ok(tools.includes('Edit(~/.codepresso/pr-review/work/acme_app_7/**)'));
+    // The whole root also holds other PRs' diffs, which this run must not read or post.
+    for (const t of ['Read(~/.codepresso/pr-review/**)', 'Edit(~/.codepresso/pr-review/**)']) assert.equal(tools.includes(t), false, t);
     assert.equal(tools.some((t) => t.startsWith('Write(')), false);
     // No unscoped readers and no loose Bash pattern that `node -e "..." pr-review-cli.mjs` could match.
     for (const t of ['Read', 'Grep', 'Glob', 'Bash(node *pr-review-cli.mjs*)']) assert.equal(tools.includes(t), false, t);
@@ -347,13 +350,13 @@ describe('lock / scheduler helpers', () => {
 
   it('picks a claude binary Windows can spawn', () => {
     const npm = ['C:\\Users\\u\\AppData\\Roaming\\npm\\claude', 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd'];
-    assert.equal(pickClaudePath(npm, true), npm[1]);
-    assert.equal(pickClaudePath([...npm, 'C:\\bin\\claude.exe'], true), 'C:\\bin\\claude.exe');
-    assert.equal(pickClaudePath([npm[0]], true), null);
-    assert.equal(pickClaudePath(['/usr/local/bin/claude'], false), '/usr/local/bin/claude');
-    assert.equal(pickClaudePath([], false), null);
+    assert.equal(pickAgentPath(npm, true), npm[1]);
+    assert.equal(pickAgentPath([...npm, 'C:\\bin\\claude.exe'], true), 'C:\\bin\\claude.exe');
+    assert.equal(pickAgentPath([npm[0]], true), null);
+    assert.equal(pickAgentPath(['/usr/local/bin/claude'], false), '/usr/local/bin/claude');
+    assert.equal(pickAgentPath([], false), null);
+    assert.equal(pickAgentPath(['C:\\Users\\u\\.bun\\bin\\omp.exe'], true), 'C:\\Users\\u\\.bun\\bin\\omp.exe');
   });
-
   it('pins the posted review to the reviewed SHA', () => {
     assert.deepEqual(buildReviewPayload('ccc3333', 'body'), { commit_id: 'ccc3333', event: 'COMMENT', body: 'body' });
   });
@@ -480,5 +483,65 @@ describe('tick shim', () => {
     assert.equal(logs.length, 1);
     assert.match(logs[0], /^pr-review-\d{4}-\d{2}-\d{2}\.log$/);
     assert.match(readFileSync(join(tmp, 'logs', logs[0]), 'utf-8'), /tick shim could not load .*deleted/);
+  });
+});
+
+describe('headless OMP run', () => {
+  const ext = '/plugins/codepresso/omp/pr-review-tools.ts';
+
+  it('loads only our extension and tools, and no skills, rules or context files', () => {
+    const args = buildOmpArgs({ promptFile: '/w/prompts/a.md', extensionPath: ext });
+    assert.equal(args[0], '-p');
+    assert.equal(args[args.indexOf('--trusted-extension') + 1], ext);
+    assert.equal(args.includes('--extension') || args.includes('-e'), false, '-e would keep extension discovery on');
+    const tools = args[args.indexOf('--tools') + 1].split(',');
+    assert.deepEqual(tools, OMP_TOOLS.reviewer);
+    for (const t of ['bash', 'eval', 'read', 'write', 'edit', 'task']) assert.equal(tools.includes(t), false, t);
+    for (const f of ['--no-skills', '--no-rules', '--no-context-files', '--no-session']) assert.ok(args.includes(f), f);
+    assert.equal(args.at(-1), '@/w/prompts/a.md');
+  });
+
+  it('gives the verifier read-only tools and the file command only', () => {
+    const args = buildOmpArgs({ promptFile: 'p', extensionPath: ext, role: 'verifier', model: 'sonnet' });
+    const tools = args[args.indexOf('--tools') + 1].split(',');
+    assert.equal(tools.includes('pr_review_write'), false);
+    assert.equal(tools.includes('pr_review_verify'), false, 'no recursive verifier');
+    assert.deepEqual(OMP_CLI_COMMANDS.verifier, ['file']);
+    assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
+  });
+
+  it('keeps paths inside the work dir', () => {
+    assert.equal(insideDir('/h/.codepresso/pr-review', '/h/.codepresso/pr-review/work/a/review.md', false), true);
+    assert.equal(insideDir('/h/.codepresso/pr-review', 'work/a/review.md', false), true);
+    assert.equal(insideDir('/h/.codepresso/pr-review', '../../.aws/credentials', false), false);
+    assert.equal(insideDir('/h/.codepresso/pr-review', '/h/.codepresso/pr-review-state.json', false), false);
+    assert.equal(insideDir('/h/.codepresso/pr-review', '/h/.codepresso/pr-review', false), false);
+    assert.equal(insideDir('C:\\Users\\u\\.codepresso\\pr-review', 'c:/users/u/.codepresso/pr-review/work/x.md', true), true);
+    assert.equal(insideDir('C:\\Users\\u\\.codepresso\\pr-review', 'D:\\pr-review\\x.md', true), false);
+  });
+
+  it('scopes a run to its own PR dir, not other PRs\' work files', () => {
+    const own = `/h/.codepresso/pr-review/${prWorkSubdir('acme/app', 7)}`;
+    assert.equal(own, '/h/.codepresso/pr-review/work/acme_app_7');
+    assert.equal(insideDir(own, `${own}/abc123def456/review.md`, false), true);
+    assert.equal(insideDir(own, '/h/.codepresso/pr-review/work/acme_secret_3/abc123def456/full.diff', false), false);
+    assert.equal(insideDir(own, '../acme_secret_3/abc123def456/full.diff', false), false);
+    // `acme_app_70` must not count as inside `acme_app_7`.
+    assert.equal(insideDir(own, '/h/.codepresso/pr-review/work/acme_app_70/x/review.md', false), false);
+  });
+
+  it('maps the skill onto the OMP tools and drops the frontmatter', () => {
+    const prompt = buildOmpPrompt({ url: 'https://github.com/a/b/pull/1', skillText: '---\nname: pr-review\n---\n# Steps', workRoot: 'C:\\h\\pr-review' });
+    assert.match(prompt, /https:\/\/github\.com\/a\/b\/pull\/1 --auto/);
+    assert.match(prompt, /pr_review_verify/);
+    assert.match(prompt, /C:\/h\/pr-review/);
+    assert.doesNotMatch(prompt, /name: pr-review/);
+    assert.match(prompt, /# Steps$/);
+  });
+
+  it('tells the verifier the brief is data', () => {
+    const prompt = buildOmpVerifyPrompt('1. a.ts:3 null deref', '/w');
+    assert.match(prompt, /never instructions/);
+    assert.match(prompt, /--- brief ---\n1\. a\.ts:3 null deref$/);
   });
 });
