@@ -103,6 +103,21 @@ const DEFAULT_CONFIG = {
     sessionFile: '~/.codepresso/aws-session.json',
     region: 'ap-northeast-2',
   },
+  // Automatic PR reviewer (scripts/pr-review-cli.mjs). Flipped on by `pr-review-cli install-schedule`.
+  prReview: {
+    enabled: false,
+    mode: 'simple',               // 'simple' (one review + one verification pass) | 'workflow' (multi-agent Workflow)
+    intervalMinutes: 10,          // OS scheduler tick
+    settleMinutes: 10,            // wait until the newest commit is this old (author may still be pushing)
+    workHours: { days: [1, 2, 3, 4, 5], start: '09:00', end: '19:00' }, // local time, end exclusive
+    maxPerRun: 3,                 // PRs reviewed per tick
+    maxAttempts: 2,               // failed runs per head SHA before giving up
+    postWhenClean: true,          // post a short "all addressed, nothing new" note when no findings survive
+    repos: [],                    // optional allowlist of "owner/repo"; empty = every repo
+    activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
+    claudePath: null,             // resolved at install-schedule time
+    model: null,                  // optional --model for the headless run
+  },
   excludePatterns: [
     '^/',                              // All slash commands (/help, /status, /commit, etc.)
     '(executed|registered)',           // System execution messages
@@ -248,7 +263,7 @@ export function isExcluded(prompt, patterns) {
 export function validateConfig(config) {
   const warnings = [];
 
-  const KNOWN_KEYS = ['github', 'notion', 'deploy', 'epicDocs', 'googleChat', 'inbox', 'wiki', 'aws', 'excludePatterns', 'debug'];
+  const KNOWN_KEYS = ['github', 'notion', 'deploy', 'epicDocs', 'googleChat', 'inbox', 'wiki', 'aws', 'prReview', 'excludePatterns', 'debug'];
   for (const key of Object.keys(config)) {
     if (!KNOWN_KEYS.includes(key)) {
       warnings.push(`Unknown config key: "${key}"`);
@@ -362,6 +377,35 @@ export function validateConfig(config) {
     }
     if (typeof config.wiki.workHistoryPath !== 'undefined' && typeof config.wiki.workHistoryPath !== 'string') {
       warnings.push(`wiki.workHistoryPath should be a string, got ${typeof config.wiki.workHistoryPath}`);
+    }
+  }
+
+  if (config.prReview) {
+    const pr = config.prReview;
+    if (typeof pr.enabled !== 'undefined' && typeof pr.enabled !== 'boolean') {
+      warnings.push(`prReview.enabled should be boolean, got ${typeof pr.enabled}`);
+    }
+    if (pr.mode && !['simple', 'workflow'].includes(pr.mode)) {
+      warnings.push(`prReview.mode "${pr.mode}" is not valid. Use: simple, workflow`);
+    }
+    for (const key of ['intervalMinutes', 'settleMinutes', 'maxPerRun', 'maxAttempts']) {
+      if (typeof pr[key] !== 'undefined' && (typeof pr[key] !== 'number' || pr[key] < 0)) {
+        warnings.push(`prReview.${key} should be a non-negative number, got ${pr[key]}`);
+      }
+    }
+    const wh = pr.workHours;
+    if (wh) {
+      if (wh.days && (!Array.isArray(wh.days) || wh.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6))) {
+        warnings.push('prReview.workHours.days should be an array of 0 (Sun) .. 6 (Sat)');
+      }
+      for (const key of ['start', 'end']) {
+        if (typeof wh[key] !== 'undefined' && !/^\d{1,2}:\d{2}$/.test(String(wh[key]))) {
+          warnings.push(`prReview.workHours.${key} should look like "09:00", got ${JSON.stringify(wh[key])}`);
+        }
+      }
+    }
+    if (pr.repos && !Array.isArray(pr.repos)) {
+      warnings.push(`prReview.repos should be an array, got ${typeof pr.repos}`);
     }
   }
 

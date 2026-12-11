@@ -1,0 +1,217 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
+  commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
+  isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
+} from '../../scripts/lib/pr-review.mjs';
+
+const ME = 'me';
+const NOW = new Date('2026-12-09T12:00:00+09:00'); // Wednesday
+
+function makePr(overrides = {}) {
+  return {
+    number: 7,
+    url: 'https://github.com/acme/app/pull/7',
+    title: 'Fix things',
+    isDraft: false,
+    state: 'OPEN',
+    headRefOid: 'ccc3333',
+    repository: { nameWithOwner: 'acme/app' },
+    author: { login: 'alice' },
+    reviewRequests: { nodes: [] },
+    reviews: { nodes: [{ author: { login: ME }, submittedAt: '2026-12-09T01:00:00Z', state: 'COMMENTED', body: 'see inline', commit: { oid: 'aaa1111' } }] },
+    comments: { nodes: [] },
+    commits: { nodes: [
+      { commit: { oid: 'aaa1111', committedDate: '2026-12-09T00:30:00Z' } },
+      { commit: { oid: 'bbb2222', committedDate: '2026-12-09T01:30:00Z' } },
+      { commit: { oid: 'ccc3333', committedDate: '2026-12-09T02:00:00Z' } },
+    ] },
+    ...overrides,
+  };
+}
+
+describe('parsePrRef', () => {
+  it('parses URLs and short refs', () => {
+    assert.deepEqual(parsePrRef('https://github.com/acme/app/pull/12'), { repo: 'acme/app', number: 12 });
+    assert.deepEqual(parsePrRef('https://github.com/acme/app/pull/12/files'), { repo: 'acme/app', number: 12 });
+    assert.deepEqual(parsePrRef('acme/app#3'), { repo: 'acme/app', number: 3 });
+    assert.equal(parsePrRef('nope'), null);
+  });
+});
+
+describe('marker', () => {
+  it('roundtrips the reviewed SHA', () => {
+    assert.equal(extractMarkerSha(`hello\n\n${buildMarker('abcdef1234')}`), 'abcdef1234');
+    assert.equal(extractMarkerSha('no marker'), null);
+  });
+});
+
+describe('isWithinWorkHours', () => {
+  const wh = { days: [1, 2, 3, 4, 5], start: '09:00', end: '19:00' };
+  it('accepts weekday office hours, end exclusive', () => {
+    assert.equal(isWithinWorkHours(new Date(2026, 11, 9, 9, 0), wh), true);
+    assert.equal(isWithinWorkHours(new Date(2026, 11, 9, 18, 59), wh), true);
+    assert.equal(isWithinWorkHours(new Date(2026, 11, 9, 19, 0), wh), false);
+    assert.equal(isWithinWorkHours(new Date(2026, 11, 9, 8, 59), wh), false);
+  });
+  it('rejects weekends', () => {
+    assert.equal(isWithinWorkHours(new Date(2026, 11, 12, 10, 0), wh), false); // Saturday
+  });
+});
+
+describe('latestViewerActivity / commitsAfter', () => {
+  it('ignores pending reviews and other people', () => {
+    const pr = makePr({
+      reviews: { nodes: [
+        { author: { login: ME }, submittedAt: null, state: 'PENDING', commit: { oid: 'ccc3333' } },
+        { author: { login: 'bob' }, submittedAt: '2026-12-09T05:00:00Z', state: 'COMMENTED', commit: { oid: 'ccc3333' } },
+      ] },
+    });
+    assert.equal(latestViewerActivity(pr, ME), null);
+  });
+
+  it('uses commit position when anchored on a review', () => {
+    const pr = makePr();
+    const act = latestViewerActivity(pr, ME);
+    assert.deepEqual(commitsAfter(pr, act).map((c) => c.oid), ['bbb2222', 'ccc3333']);
+  });
+
+  it('falls back to time when the reviewed commit was force-pushed away', () => {
+    const pr = makePr();
+    const act = { at: '2026-12-09T01:45:00Z', commitOid: 'gone999' };
+    assert.deepEqual(commitsAfter(pr, act).map((c) => c.oid), ['ccc3333']);
+  });
+
+  it('uses time for a conversation comment newer than the review', () => {
+    const pr = makePr({ comments: { nodes: [{ author: { login: ME }, createdAt: '2026-12-09T01:45:00Z', body: 'one more' }] } });
+    const act = latestViewerActivity(pr, ME);
+    assert.equal(act.commitOid, null);
+    assert.deepEqual(commitsAfter(pr, act).map((c) => c.oid), ['ccc3333']);
+  });
+});
+
+describe('evaluatePr', () => {
+  const opts = { settleMinutes: 10, maxAttempts: 2 };
+
+  it('is eligible after fix commits on a PR I reviewed', () => {
+    const r = evaluatePr(makePr(), ME, { prs: {} }, NOW, opts);
+    assert.equal(r.eligible, true);
+    assert.equal(r.baseSha, 'aaa1111');
+    assert.equal(r.headSha, 'ccc3333');
+    assert.equal(r.newCommits.length, 2);
+  });
+
+  it('skips drafts, own PRs, closed PRs', () => {
+    assert.equal(evaluatePr(makePr({ isDraft: true }), ME, { prs: {} }, NOW, opts).reason, 'draft');
+    assert.equal(evaluatePr(makePr({ author: { login: ME } }), ME, { prs: {} }, NOW, opts).reason, 'own-pr');
+    assert.equal(evaluatePr(makePr({ state: 'MERGED' }), ME, { prs: {} }, NOW, opts).reason, 'not-open');
+  });
+
+  it('requires me to be a reviewer who commented', () => {
+    const notReviewer = makePr({ reviews: { nodes: [] }, comments: { nodes: [{ author: { login: ME }, createdAt: '2026-12-09T01:00:00Z', body: 'drive-by' }] } });
+    assert.equal(evaluatePr(notReviewer, ME, { prs: {} }, NOW, opts).reason, 'not-reviewer');
+    const requestedNoComment = makePr({ reviews: { nodes: [] }, reviewRequests: { nodes: [{ requestedReviewer: { login: ME } }] } });
+    assert.equal(evaluatePr(requestedNoComment, ME, { prs: {} }, NOW, opts).reason, 'no-comment');
+  });
+
+  it('skips when nothing was pushed after my comment', () => {
+    const pr = makePr({ reviews: { nodes: [{ author: { login: ME }, submittedAt: '2026-12-09T03:00:00Z', state: 'COMMENTED', commit: { oid: 'ccc3333' } }] } });
+    assert.equal(evaluatePr(pr, ME, { prs: {} }, NOW, opts).reason, 'no-new-commits');
+  });
+
+  it('waits while the author may still be pushing', () => {
+    const soon = new Date(Date.parse('2026-12-09T02:05:00Z'));
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, soon, opts).reason, 'settling');
+  });
+
+  it('never reviews the same head twice (state or marker) and gives up after maxAttempts', () => {
+    const key = 'acme/app#7';
+    assert.equal(evaluatePr(makePr(), ME, { prs: { [key]: { reviewedSha: 'ccc3333' } } }, NOW, opts).reason, 'already-reviewed');
+    const marked = makePr({ comments: { nodes: [{ author: { login: ME }, createdAt: '2026-12-09T00:10:00Z', body: buildMarker('ccc3333') }] } });
+    assert.equal(evaluatePr(marked, ME, { prs: {} }, NOW, opts).reason, 'already-reviewed');
+    assert.equal(evaluatePr(makePr(), ME, { prs: { [key]: { attempts: { ccc3333: 2 } } } }, NOW, opts).reason, 'gave-up');
+  });
+
+  it('ignores backlog older than activeSince', () => {
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, NOW, { ...opts, activeSince: '2026-12-09T03:00:00Z' }).reason, 'before-active-since');
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, NOW, { ...opts, activeSince: '2026-12-09T01:00:00Z' }).eligible, true);
+  });
+
+  it('honours the repo allowlist', () => {
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, NOW, { ...opts, repos: ['acme/other'] }).reason, 'repo-not-allowed');
+  });
+});
+
+describe('state file', () => {
+  let tmp;
+  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'cp-prr-')); });
+  afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
+
+  it('records attempts and reviews, prunes entries older than 30 days', () => {
+    const path = join(tmp, 'state.json');
+    const s = loadState(path);
+    recordAttempt(s, 'a/b#1', 'sha1', NOW);
+    recordAttempt(s, 'a/b#1', 'sha1', NOW);
+    recordReviewed(s, 'a/b#1', 'sha1', NOW);
+    s.prs['old/x#1'] = { updatedAt: '2026-10-01T00:00:00Z' };
+    saveState(path, s, NOW);
+    const back = loadState(path);
+    assert.equal(back.prs['a/b#1'].attempts.sha1, 2);
+    assert.equal(back.prs['a/b#1'].reviewedSha, 'sha1');
+    assert.equal(back.prs['old/x#1'], undefined);
+  });
+});
+
+describe('lock / scheduler helpers', () => {
+  it('treats old or missing locks as stale', () => {
+    assert.equal(isLockStale({ at: new Date(NOW.getTime() - 61 * 60_000).toISOString() }, NOW), true);
+    assert.equal(isLockStale({ at: new Date(NOW.getTime() - 5 * 60_000).toISOString() }, NOW), false);
+    assert.equal(isLockStale(null, NOW), true);
+  });
+
+  it('builds headless claude args; Workflow only in workflow mode', () => {
+    const simple = buildClaudeArgs('https://github.com/a/b/pull/1');
+    assert.equal(simple[0], '-p');
+    assert.equal(simple[1], '/codepresso:pr-review https://github.com/a/b/pull/1 --auto');
+    assert.equal(simple.includes('Workflow'), false);
+    assert.equal(buildClaudeArgs('u', { mode: 'workflow', model: 'opus' }).includes('Workflow'), true);
+    assert.deepEqual(buildClaudeArgs('u', { model: 'opus' }).slice(-2), ['--model', 'opus']);
+  });
+
+  it('replaces its own crontab line and keeps others', () => {
+    const opts = { nodePath: '/n', shimPath: '/s.mjs', logPath: '/l', pathEnv: '/bin', intervalMinutes: 10 };
+    const once = buildCrontab('0 1 * * * backup\n', opts);
+    const twice = buildCrontab(once, { ...opts, intervalMinutes: 5 });
+    const lines = twice.trim().split('\n');
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0], '0 1 * * * backup');
+    assert.match(lines[1], new RegExp(`^\\*/5 .*# ${TASK_NAME}$`));
+    assert.equal(removeFromCrontab(twice), '0 1 * * * backup\n');
+  });
+
+  it('builds a hidden-window Windows launcher', () => {
+    const vbs = buildWindowsLauncher('C:\\node\\node.exe', 'C:\\Users\\u\\.codepresso\\bin\\pr-review-tick.mjs');
+    assert.match(vbs, /, 0, False/);
+    assert.match(vbs, /""C:\\node\\node\.exe""/);
+  });
+});
+
+describe('branch update request', () => {
+  const line = buildUpdateBranchLine('main', 3);
+  it('says how many target-branch commits are missing', () => {
+    assert.equal(line, '`main` 브랜치의 최신 커밋 3개가 이 PR에 반영되어 있지 않습니다. 해당 브랜치 최신화 부탁드립니다!');
+  });
+  it('goes right after the mention paragraph', () => {
+    const body = '@alice 님, 확인 부탁드립니다!\n\n## 🤖 리뷰\n\n내용';
+    assert.equal(insertAfterMention(body, line), `@alice 님, 확인 부탁드립니다!\n\n${line}\n\n## 🤖 리뷰\n\n내용`);
+  });
+  it('goes on top without a mention, and is never duplicated', () => {
+    assert.equal(insertAfterMention('## 🤖 리뷰', line), `${line}\n\n## 🤖 리뷰`);
+    const already = `@alice 님\n\n${line}\n\n## 🤖`;
+    assert.equal(insertAfterMention(already, line), already);
+  });
+});

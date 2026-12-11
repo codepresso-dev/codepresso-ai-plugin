@@ -34,6 +34,7 @@ codepresso-plugin/
 │   │   ├── aws-ini.mjs            # Safe ~/.aws INI section rename/upsert (pure, tested)
 │   │   ├── aws-cred-install.mjs   # Copies credential_process entry to ~/.codepresso/bin + repoints stale ~/.aws/config (tested)
 │   │   ├── candidate-session.mjs  # KST parsing, session end-cause verdicts, log classification, Google Chat report (pure, tested)
+│   │   ├── pr-review.mjs          # PR follow-up review: eligibility, work hours, state, scheduler builders (pure, tested)
 │   │   └── candidate-submissions.mjs # Identity checks, opt content-schema name, time-window filter, submission chat reports (pure, tested)
 │   ├── aidlc-cli.mjs              # CLI: detect/scan/score/plan/apply-static (JSON output)
 │   ├── aws-cli.mjs                # CLI: status/detect-mfa/refresh/setup (JSON output)
@@ -46,6 +47,7 @@ codepresso-plugin/
 │   ├── pre-tool-notion-inject.mjs # PreToolUse hook: task picker + PR title enforcement (opt-in notion.taskWorkflow) + wiki notice
 │   ├── post-tool-git-watcher.mjs  # PostToolUse:Bash hook: PR commit comment + merge transition (opt-in notion.taskWorkflow)
 │   ├── handle-merge-transition.mjs # Detached: PR merge → task complete → epic cascade
+│   ├── pr-review-cli.mjs          # CLI: poll/context/file/post/tick/install-schedule/uninstall-schedule/status
 │   └── inbox-cli.mjs              # CLI dispatcher invoked by the scan-inbox skill (prep/redact/stage/complete/schema-cache)
 ├── skills/
 │   ├── setup/SKILL.md             # Interactive setup wizard
@@ -62,6 +64,7 @@ codepresso-plugin/
 │   ├── aidlc-doctor/SKILL.md      # AIDLC diagnose-only (score + gap report, no writes)
 │   ├── aws-login/SKILL.md         # Refresh short-lived AWS MFA session (credential_process bridge)
 │   ├── candidate-session/SKILL.md # Why did a live candidate's assessment end when it did? (read-only DB + logs → chat report)
+│   ├── pr-review/SKILL.md         # Follow-up review of fix commits → verified, plain-Korean review comment
 │   └── candidate-submissions/SKILL.md # What did a live candidate submit, run and auto-save? (read-only DB + S3 → chat report / code file)
 ├── tests/lib/                     # Unit tests (node:test + node:assert)
 ├── mcp/
@@ -172,6 +175,17 @@ Handles the live inbound "응시자 X의 제출 내역 / 최종 제출 여부 / 
 - **Content schema:** task ↔ `task_map_test_template` lives in `cp_codepresso_<db-version>` on opt (backend/main `HibernateConfig` rewrites `cp_codepresso` at runtime). The version is read from SSM `/online-platform-global/properties_opt/db-version` on every run — usually the newest dated schema, but not always. The value is regex-checked before it is spliced into SQL; `--schema` overrides it.
 - **S3:** `codepresso-global-user-multi-file/opt/custom_assessment/{assessmentId}/{uuid}/{taskId}/{run_code|save|submit_answer}/`. CODE writes `submit_answer/main.*`; MULTI_FILE_CODE writes the whole tree to all three; EMBED labs incl. opencode write `run_code/` (workspace at start) and `submit_answer/` (workspace at submit). Labs also have `opt/backup/{uuid}/{assessmentId}/{taskId}/{taskId}/`, the workspace the file-server backs up about every 5 minutes (folder `backup`); its siblings `.opencode-data/` and `.ide-state/` are never read. Only the current files are listed (`list-objects-v2`, `summarizeS3`): support asked for the present state, not the version history, although the bucket is versioned. Downloaded paths are checked for `..`/absolute segments, folder-marker keys are skipped, and each download goes to a new timestamped folder (an explicit `--out` must be empty) so deleted files never linger from an earlier run.
 - **Code privacy:** `code` checks the row belongs to the user, writes it to a file (mode 600, default under the OS temp dir) and prints only path, line count and sha256. Line counts use `array_length(string_to_array(code, E'\n'), 1)`, the same formula support staff use in ad-hoc SQL.
+
+### 16. Automatic PR Follow-up Review (`pr-review`)
+
+Reviews fix commits on PRs I review. Trigger (all must hold, `evaluatePr` in `lib/pr-review.mjs`): PR open and not draft, not mine, I am a requested reviewer or already reviewed, I have a submitted review or conversation comment, commits exist after that activity, the head SHA was not reviewed yet (state file **or** the hidden `<!-- codepresso:pr-review sha=… -->` marker, so two machines don't double-post), the newest commit is older than `settleMinutes` and newer than `activeSince`.
+
+- **New commits:** anchored on my latest review → commits after its `commit.oid`; anchored on a conversation comment, or the reviewed commit was force-pushed away → commits with a later `committedDate`.
+- **Search:** `review-requested:@me` **and** `reviewed-by:@me` (GitHub drops the review request once I review, so the first query alone misses every follow-up).
+- **Timing:** an OS scheduler (Windows Task Scheduler via a hidden-window `.vbs`, or crontab) runs `~/.codepresso/bin/pr-review-tick.mjs tick` every `intervalMinutes`. `tick` exits outside `workHours`, holds a lock (`~/.codepresso/pr-review.lock`, stale after 60 min), reviews at most `maxPerRun` PRs, and retries a failed head SHA up to `maxAttempts`. Polling is plain `gh api graphql` (2 calls/tick); Claude only starts when a PR qualifies.
+- **Stable entry:** like `aws-cred-process`, the scheduler must not point into the versioned plugin cache. The shim finds the current install in `~/.claude/plugins/installed_plugins.json` on every tick and falls back to the path known at install time.
+- **Review:** `tick` runs `claude -p "/codepresso:pr-review <url> --auto"` with `--allowedTools` limited to the CLI, Read/Grep/Glob, Write under `~/.codepresso/pr-review/`, Agent (and Workflow in `workflow` mode). `mode: simple` = one review pass + one fresh verification Agent; `mode: workflow` = multi-agent Workflow, chosen at setup. Posting is `gh pr review --comment` only — never approve/request changes. `context` writes the **whole PR diff** (what gets reviewed — a fix that is fine alone can be wrong next to the rest of the PR) plus the diff since my last review (only to tell what is new and to check my earlier comments). It also returns the PR description and the author's replies (conversation, review bodies, inline replies); findings they already explain or defer are not posted. The description itself is also reviewed (mismatch with the code, not updated after fix commits, required template sections empty), always as 검토 필요.
+- **State:** `~/.codepresso/pr-review-state.json` (`reviewedSha`, per-SHA `attempts`, `lastTickAt`; pruned after 30 days). Work files: `~/.codepresso/pr-review/work/<repo>_<n>/<sha>/`.
 
 ### AIDLC Scaffolder (`aidlc-init` / `aidlc-doctor`)
 
@@ -325,6 +339,18 @@ All state lives in `.codepresso/state/` with `codepresso-` prefix:
     "sessionFile": "~/.codepresso/aws-session.json", // Cached session credentials (chmod 600)
     "region": "ap-northeast-2"                     // Default AWS region
   },
+  "prReview": {
+    "enabled": false,                              // Flipped true by `pr-review-cli install-schedule`
+    "mode": "simple",                              // "simple" | "workflow" (multi-agent, chosen at setup)
+    "intervalMinutes": 10,                         // OS scheduler tick
+    "settleMinutes": 10,                           // Wait until the newest commit is this old
+    "workHours": { "days": [1,2,3,4,5], "start": "09:00", "end": "19:00" }, // Local time, end exclusive
+    "maxPerRun": 3, "maxAttempts": 2,
+    "postWhenClean": true,                         // Post a short "all addressed" note when nothing survives
+    "repos": [],                                   // Optional "owner/repo" allowlist
+    "activeSince": null,                           // Set at install; older commits never trigger
+    "claudePath": null, "model": null
+  },
   "excludePatterns": [                             // Regex patterns (kept for future use)
     "^/",
     "(executed|registered)"
@@ -407,7 +433,7 @@ echo '{"toolInput":{"command":"git commit -m \"test\""},"toolOutput":"[main abc1
 | Notion API key | No | Notion task sync features |
 | AWS CLI | No | Deploy features (ECS, CodePipeline), MFA session, `candidate-session` (RDS Data API + CloudWatch Logs), `candidate-submissions` (RDS Data API + SSM + S3) |
 | `gws` CLI | No | Daily Google Chat bookends |
-| `claude` CLI | No | Morning motivational phrase and evening Haiku summary |
+| `claude` CLI | No | Morning motivational phrase, evening Haiku summary, headless PR follow-up review |
 
 ---
 

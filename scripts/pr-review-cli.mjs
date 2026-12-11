@@ -1,0 +1,442 @@
+#!/usr/bin/env node
+// Automatic PR reviewer — deterministic side (polling, context, posting, scheduling).
+// The review itself is done by Claude following skills/pr-review/SKILL.md.
+//
+//   poll                         Which PRs need a review now (JSON, no LLM)
+//   context <pr>                 Incremental diff + my previous comments → files (JSON)
+//   file <owner/repo> <ref> <path>  Print one file at a ref (for surrounding code)
+//   post <pr> --sha <sha> --body-file <f> [--dry-run] | --no-comment   Post review comment + mark reviewed
+//   tick                         Scheduler entry: work-hours guard → poll → headless claude per PR
+//   install-schedule [--interval N] / uninstall-schedule / status
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, appendFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { homedir, platform } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { loadConfig } from './lib/config.mjs';
+import {
+  parsePrRef, prKey, buildMarker, extractMarkerSha, isWithinWorkHours, evaluatePr,
+  latestViewerActivity, commitsAfter,
+  buildSearchQueries, SEARCH_GRAPHQL, PR_GRAPHQL, loadState, saveState, recordAttempt,
+  recordReviewed, isLockStale, buildClaudeArgs, buildWindowsLauncher, buildSchtasksArgs,
+  buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, buildUpdateBranchLine, insertAfterMention,
+} from './lib/pr-review.mjs';
+
+const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const HOME_DIR = join(homedir(), '.codepresso');
+const WORK_ROOT = join(HOME_DIR, 'pr-review');
+const STATE_FILE = join(HOME_DIR, 'pr-review-state.json');
+const LOCK_FILE = join(HOME_DIR, 'pr-review.lock');
+const GLOBAL_CONFIG = join(HOME_DIR, 'config.json');
+const BIN_DIR = join(HOME_DIR, 'bin');
+const SHIM_PATH = join(BIN_DIR, 'pr-review-tick.mjs');
+const VBS_PATH = join(BIN_DIR, 'pr-review-tick.vbs');
+const IS_WINDOWS = platform() === 'win32';
+const REVIEW_TIMEOUT_MS = 20 * 60_000;
+
+function out(obj) {
+  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+}
+
+function fail(msg, code = 1) {
+  process.stderr.write(`pr-review-cli: ${msg}\n`);
+  process.exit(code);
+}
+
+function flag(args, name) {
+  const i = args.indexOf(name);
+  return i !== -1 ? args[i + 1] : undefined;
+}
+
+function log(line) {
+  try {
+    mkdirSync(join(HOME_DIR, 'logs'), { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    appendFileSync(join(HOME_DIR, 'logs', `pr-review-${day}.log`), `[${new Date().toISOString()}] ${line}\n`);
+  } catch { /* logging is best-effort */ }
+}
+
+// Global config only: tick runs from the scheduler, not from a project dir.
+function reviewConfig() {
+  return loadConfig(homedir()).prReview ?? {};
+}
+
+function gh(args, opts = {}) {
+  return execFileSync('gh', args, {
+    encoding: 'utf-8',
+    timeout: opts.timeout ?? 60_000,
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function graphql(query, vars) {
+  const args = ['api', 'graphql', '-f', `query=${query}`];
+  for (const [k, v] of Object.entries(vars)) {
+    args.push(typeof v === 'number' ? '-F' : '-f', `${k}=${v}`);
+  }
+  return JSON.parse(gh(args)).data;
+}
+
+function workDir(repo, number, sha) {
+  const dir = join(WORK_ROOT, 'work', `${repo.replace('/', '_')}_${number}`, sha.slice(0, 12));
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// --- poll ------------------------------------------------------------------
+
+function pollCandidates(cfg, now = new Date()) {
+  const state = loadState(STATE_FILE);
+  const seen = new Map();
+  let viewer = null;
+  for (const q of buildSearchQueries()) {
+    const data = graphql(SEARCH_GRAPHQL, { q });
+    viewer = data.viewer.login;
+    for (const pr of data.search.nodes) {
+      if (pr?.number) seen.set(prKey(pr.repository.nameWithOwner, pr.number), pr);
+    }
+  }
+  const results = [...seen.values()].map((pr) => evaluatePr(pr, viewer, state, now, cfg));
+  return { viewer, results };
+}
+
+function cmdPoll() {
+  const { viewer, results } = pollCandidates(reviewConfig());
+  out({
+    viewer,
+    eligible: results.filter((r) => r.eligible),
+    skipped: results.filter((r) => !r.eligible).map(({ key, reason }) => ({ key, reason })),
+  });
+}
+
+// --- context -----------------------------------------------------------------
+
+/** How many target-branch commits the PR head is missing. null when GitHub can't compare. */
+function behindBy(repo, baseBranch, headSha) {
+  try {
+    return Number(gh(['api', `repos/${repo}/compare/${baseBranch}...${headSha}`, '--jq', '.behind_by']).trim());
+  } catch {
+    return null;
+  }
+}
+
+function fetchPr(ref) {
+  const [owner, name] = ref.repo.split('/');
+  const data = graphql(PR_GRAPHQL, { owner, name, number: ref.number });
+  return { viewer: data.viewer.login, pr: data.repository.pullRequest };
+}
+
+function cmdContext(args) {
+  const ref = parsePrRef(args[0]);
+  if (!ref) fail('usage: context <pr-url | owner/repo#N>', 2);
+  const cfg = reviewConfig();
+  const { viewer, pr } = fetchPr(ref);
+  const headSha = pr.headRefOid;
+  // Manual runs may target any PR, so the base is derived directly instead of via evaluatePr's gates.
+  const activity = latestViewerActivity(pr, viewer);
+  const ev = evaluatePr(pr, viewer, loadState(STATE_FILE), new Date(), cfg);
+  ev.baseSha = activity?.commitOid ?? null;
+  ev.newCommits = activity ? commitsAfter(pr, activity) : (pr.commits?.nodes ?? []).map((n) => n.commit);
+  const dir = workDir(ref.repo, ref.number, headSha);
+
+  // The whole PR is what gets reviewed: a fix that looks right on its own can be wrong
+  // next to the rest of the PR. Never truncated; the skill reads it per file when large.
+  const fullDiff = gh(['pr', 'diff', String(ref.number), '-R', ref.repo]);
+  writeFileSync(join(dir, 'full.diff'), fullDiff);
+
+  let incremental = null;
+  let incrementalNote = null;
+  if (ev.baseSha && ev.baseSha !== headSha) {
+    try {
+      incremental = gh(['api', `repos/${ref.repo}/compare/${ev.baseSha}...${headSha}`,
+        '-H', 'Accept: application/vnd.github.diff']);
+    } catch {
+      incrementalNote = 'The last reviewed commit is gone (force-push). Use newCommits to tell what is new.';
+    }
+  } else if (!ev.baseSha) {
+    incrementalNote = 'My last comment was not tied to a commit. Use newCommits to tell what is new.';
+  }
+  if (incremental !== null) writeFileSync(join(dir, 'incremental.diff'), incremental);
+
+  // My earlier remarks, so the review can check whether each one was addressed.
+  const allInline = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${ref.repo}/pulls/${ref.number}/comments`])).flat();
+  const inline = allInline
+    .filter((c) => c.user?.login === viewer)
+    .map((c) => ({ kind: 'inline', id: c.id, path: c.path, line: c.line ?? c.original_line, body: c.body, at: c.created_at }));
+  const strip = (b) => String(b || '').replace(/<!-- codepresso:pr-review[^>]*-->/g, '').trim();
+  const reviews = (pr.reviews?.nodes ?? [])
+    .filter((r) => r.author?.login === viewer && r.body?.trim())
+    .map((r) => ({ kind: extractMarkerSha(r.body) ? 'auto-review' : 'review', body: strip(r.body), at: r.submittedAt }));
+  const comments = (pr.comments?.nodes ?? [])
+    .filter((c) => c.author?.login === viewer)
+    .map((c) => ({ kind: 'comment', body: strip(c.body), at: c.createdAt }));
+  const previous = [...inline, ...reviews, ...comments].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-40);
+
+  // The author's own explanations: a finding already answered here must not be posted again.
+  const author = pr.author?.login;
+  const clip = (b, max = 4000) => (String(b || '').length > max ? `${String(b).slice(0, max)}…(잘림)` : String(b || ''));
+  const authorReplies = [
+    ...allInline.filter((c) => c.user?.login === author)
+      .map((c) => ({ kind: 'inline', path: c.path, line: c.line ?? c.original_line, inReplyTo: c.in_reply_to_id ?? null, body: clip(c.body), at: c.created_at })),
+    ...(pr.reviews?.nodes ?? []).filter((r) => r.author?.login === author && r.body?.trim())
+      .map((r) => ({ kind: 'review', body: clip(r.body), at: r.submittedAt })),
+    ...(pr.comments?.nodes ?? []).filter((c) => c.author?.login === author)
+      .map((c) => ({ kind: 'comment', body: clip(c.body), at: c.createdAt })),
+  ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-60);
+
+  const view = JSON.parse(gh(['pr', 'view', String(ref.number), '-R', ref.repo, '--json', 'commits,body,baseRefName,files']));
+  const behind = behindBy(ref.repo, view.baseRefName, headSha);
+  const commitsMeta = view.commits ?? [];
+  const newOids = new Set((ev.newCommits ?? []).map((c) => c.oid));
+  const newCommits = commitsMeta.filter((c) => newOids.has(c.oid))
+    .map((c) => ({ oid: c.oid.slice(0, 12), message: c.messageHeadline, at: c.committedDate }));
+
+  const context = {
+    pr: { repo: ref.repo, number: ref.number, url: pr.url, title: pr.title, isDraft: pr.isDraft, headSha },
+    viewer,
+    eligibleNow: ev.eligible,
+    reason: ev.reason,
+    baseSha: ev.baseSha ?? null,
+    newCommits,
+    previousComments: previous,
+    prAuthor: author,
+    baseBranch: view.baseRefName,
+    behindBy: behind,
+    prDescription: clip(view.body, 20000),
+    authorReplies,
+    files: {
+      fullDiff: join(dir, 'full.diff'),
+      incrementalDiff: incremental !== null ? join(dir, 'incremental.diff') : null,
+      reviewBody: join(dir, 'review.md'),
+    },
+    fullDiffChars: fullDiff.length,
+    changedFiles: (view.files ?? []).map((f) => ({ path: f.path, additions: f.additions, deletions: f.deletions })),
+    note: incrementalNote,
+    mode: cfg.mode ?? 'simple',
+    postWhenClean: cfg.postWhenClean !== false,
+  };
+  writeFileSync(join(dir, 'context.json'), JSON.stringify(context, null, 2));
+  out(context);
+}
+
+// --- file ------------------------------------------------------------------
+
+function cmdFile(args) {
+  const [repo, ref, path] = args;
+  if (!repo || !ref || !path) fail('usage: file <owner/repo> <ref> <path>', 2);
+  const safe = path.split('/').map(encodeURIComponent).join('/');
+  process.stdout.write(gh(['api', `repos/${repo}/contents/${safe}?ref=${encodeURIComponent(ref)}`,
+    '-H', 'Accept: application/vnd.github.raw']));
+}
+
+// --- post ------------------------------------------------------------------
+
+function cmdPost(args) {
+  const ref = parsePrRef(args[0]);
+  const sha = flag(args, '--sha');
+  const bodyFile = flag(args, '--body-file');
+  if (!ref || !sha) fail('usage: post <pr> --sha <headSha> (--body-file <file> [--dry-run] | --no-comment)', 2);
+  const key = prKey(ref.repo, ref.number);
+
+  // Nothing worth posting: only remember the SHA so the next tick does not review it again.
+  if (args.includes('--no-comment')) {
+    const state = loadState(STATE_FILE);
+    recordReviewed(state, key, sha);
+    saveState(STATE_FILE, state);
+    log(`marked ${key} @ ${sha.slice(0, 12)} (no comment)`);
+    out({ posted: false, marked: true, pr: key, sha });
+    return;
+  }
+  if (!bodyFile) fail('--body-file is required unless --no-comment', 2);
+  const body = readFileSync(bodyFile, 'utf-8').trim();
+  if (!body) fail('review body is empty', 2);
+
+  // The comment must open by tagging the PR author; add a polite request when the model left it out.
+  const view = JSON.parse(gh(['pr', 'view', String(ref.number), '-R', ref.repo, '--json', 'author,baseRefName']));
+  const author = view.author?.login;
+  let tagged = author && !body.startsWith(`@${author}`)
+    ? `@${author} 님, 수정 커밋 리뷰 코멘트 남겨 드립니다. 확인 부탁드립니다!\n\n${body}`
+    : body;
+  // Same for the branch-update request: checked again at post time, the target branch may have moved.
+  const behind = behindBy(ref.repo, view.baseRefName, sha);
+  if (behind > 0) tagged = insertAfterMention(tagged, buildUpdateBranchLine(view.baseRefName, behind));
+  const final =`${tagged}\n\n${buildMarker(sha)}\n`;
+  if (args.includes('--dry-run')) {
+    out({ posted: false, dryRun: true, body: final });
+    return;
+  }
+  const tmp = `${bodyFile}.final.md`;
+  writeFileSync(tmp, final);
+  gh(['pr', 'review', String(ref.number), '-R', ref.repo, '--comment', '--body-file', tmp]);
+
+  const state = loadState(STATE_FILE);
+  recordReviewed(state, key, sha);
+  saveState(STATE_FILE, state);
+  log(`posted ${key} @ ${sha.slice(0, 12)}`);
+  out({ posted: true, pr: key, sha });
+}
+
+// --- tick (scheduler entry) ------------------------------------------------
+
+function acquireLock(now) {
+  try {
+    if (existsSync(LOCK_FILE)) {
+      const lock = JSON.parse(readFileSync(LOCK_FILE, 'utf-8'));
+      if (!isLockStale(lock, now)) return false;
+    }
+  } catch { /* unreadable lock → overwrite */ }
+  mkdirSync(HOME_DIR, { recursive: true });
+  writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, at: now.toISOString() }));
+  return true;
+}
+
+function quoteForCmd(a) {
+  return /[\s"&|<>^()*]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a;
+}
+
+function runHeadlessReview(cand, cfg) {
+  const claude = cfg.claudePath || 'claude';
+  const args = buildClaudeArgs(cand.url, { mode: cfg.mode, model: cfg.model });
+  const viaCmd = IS_WINDOWS && /\.(cmd|bat)$/i.test(claude);
+  mkdirSync(WORK_ROOT, { recursive: true });
+  const res = viaCmd
+    ? spawnSync([claude, ...args].map(quoteForCmd).join(' '), { cwd: WORK_ROOT, shell: true, encoding: 'utf-8', timeout: REVIEW_TIMEOUT_MS, windowsHide: true })
+    : spawnSync(claude, args, { cwd: WORK_ROOT, encoding: 'utf-8', timeout: REVIEW_TIMEOUT_MS, windowsHide: true });
+  const tail = (s) => String(s || '').slice(-2000);
+  log(`claude exit=${res.status} ${cand.key}\n--- stdout ---\n${tail(res.stdout)}\n--- stderr ---\n${tail(res.stderr)}${res.error ? `\nerror: ${res.error.message}` : ''}`);
+}
+
+function cmdTick() {
+  const cfg = reviewConfig();
+  const now = new Date();
+  if (cfg.enabled !== true) return;
+  if (!isWithinWorkHours(now, cfg.workHours)) return;
+  if (!acquireLock(now)) { log('tick skipped: previous run still active'); return; }
+  try {
+    const { results } = pollCandidates(cfg, now);
+    const eligible = results.filter((r) => r.eligible).slice(0, cfg.maxPerRun ?? 3);
+    log(`tick: ${results.length} PRs checked, ${eligible.length} to review`);
+    for (const cand of eligible) {
+      const state = loadState(STATE_FILE);
+      recordAttempt(state, cand.key, cand.headSha);
+      saveState(STATE_FILE, state);
+      runHeadlessReview(cand, cfg);
+      const after = loadState(STATE_FILE).prs[cand.key];
+      log(`${cand.key} @ ${cand.headSha.slice(0, 12)}: ${after?.reviewedSha === cand.headSha ? 'reviewed' : 'not posted (will retry until maxAttempts)'}`);
+    }
+    const s = loadState(STATE_FILE);
+    s.lastTickAt = now.toISOString();
+    saveState(STATE_FILE, s);
+  } catch (err) {
+    log(`tick error: ${err.message}`);
+  } finally {
+    rmSync(LOCK_FILE, { force: true });
+  }
+}
+
+// --- schedule --------------------------------------------------------------
+
+function updateGlobalPrReview(patch) {
+  let cfg = {};
+  try { cfg = JSON.parse(readFileSync(GLOBAL_CONFIG, 'utf-8')); } catch { /* new file */ }
+  cfg.prReview = { ...(cfg.prReview ?? {}), ...patch };
+  mkdirSync(HOME_DIR, { recursive: true });
+  writeFileSync(GLOBAL_CONFIG, JSON.stringify(cfg, null, 2));
+}
+
+function resolveClaudePath() {
+  try {
+    const found = execFileSync(IS_WINDOWS ? 'where' : 'which', ['claude'], { encoding: 'utf-8' })
+      .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    // Prefer a real executable over a .cmd shim on Windows.
+    return found.find((p) => /\.exe$/i.test(p)) ?? found[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function cmdInstallSchedule(args) {
+  const cfg = reviewConfig();
+  const interval = Number(flag(args, '--interval') ?? cfg.intervalMinutes ?? 10);
+  if (!Number.isInteger(interval) || interval < 1 || interval > 59) fail('--interval must be 1..59 minutes', 2);
+
+  mkdirSync(BIN_DIR, { recursive: true });
+  writeFileSync(SHIM_PATH, buildTickShim(PLUGIN_ROOT));
+
+  const claudePath = cfg.claudePath || resolveClaudePath();
+  if (!claudePath) fail('claude CLI not found on PATH. Install it or set prReview.claudePath.', 3);
+  updateGlobalPrReview({ enabled: true, intervalMinutes: interval, claudePath, activeSince: cfg.activeSince || new Date().toISOString() });
+
+  if (IS_WINDOWS) {
+    writeFileSync(VBS_PATH, buildWindowsLauncher(process.execPath, SHIM_PATH));
+    execFileSync('schtasks', buildSchtasksArgs(VBS_PATH, interval), { stdio: 'pipe' });
+  } else {
+    let existing = '';
+    try { existing = execFileSync('crontab', ['-l'], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }); } catch { /* no crontab yet */ }
+    const next = buildCrontab(existing, {
+      nodePath: process.execPath,
+      shimPath: SHIM_PATH,
+      logPath: join(HOME_DIR, 'logs', 'pr-review-cron.log'),
+      pathEnv: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+      intervalMinutes: interval,
+    });
+    mkdirSync(join(HOME_DIR, 'logs'), { recursive: true });
+    execFileSync('crontab', ['-'], { input: next });
+  }
+  out({ installed: true, scheduler: IS_WINDOWS ? 'schtasks' : 'crontab', intervalMinutes: interval, shim: SHIM_PATH, claudePath });
+}
+
+function cmdUninstallSchedule() {
+  if (IS_WINDOWS) {
+    try { execFileSync('schtasks', ['/Delete', '/F', '/TN', TASK_NAME], { stdio: 'pipe' }); } catch { /* not installed */ }
+    rmSync(VBS_PATH, { force: true });
+  } else {
+    let existing = '';
+    try { existing = execFileSync('crontab', ['-l'], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }); } catch { /* none */ }
+    execFileSync('crontab', ['-'], { input: removeFromCrontab(existing) });
+  }
+  rmSync(SHIM_PATH, { force: true });
+  updateGlobalPrReview({ enabled: false });
+  out({ uninstalled: true });
+}
+
+function cmdStatus() {
+  const cfg = reviewConfig();
+  let scheduled = false;
+  try {
+    if (IS_WINDOWS) {
+      execFileSync('schtasks', ['/Query', '/TN', TASK_NAME], { stdio: 'pipe' });
+      scheduled = true;
+    } else {
+      scheduled = execFileSync('crontab', ['-l'], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).includes(`# ${TASK_NAME}`);
+    }
+  } catch { /* not scheduled */ }
+  const state = loadState(STATE_FILE);
+  out({
+    config: cfg,
+    scheduled,
+    withinWorkHoursNow: isWithinWorkHours(new Date(), cfg.workHours),
+    lastTickAt: state.lastTickAt ?? null,
+    trackedPrs: Object.keys(state.prs).length,
+    locked: existsSync(LOCK_FILE),
+  });
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+try {
+  switch (cmd) {
+    case 'poll': cmdPoll(); break;
+    case 'context': cmdContext(rest); break;
+    case 'file': cmdFile(rest); break;
+    case 'post': cmdPost(rest); break;
+    case 'tick': cmdTick(); break;
+    case 'install-schedule': cmdInstallSchedule(rest); break;
+    case 'uninstall-schedule': cmdUninstallSchedule(); break;
+    case 'status': cmdStatus(); break;
+    default: fail('commands: poll | context | file | post | tick | install-schedule | uninstall-schedule | status', 2);
+  }
+} catch (err) {
+  if (cmd === 'tick') log(`tick fatal: ${err.message}`);
+  else fail(String(err.stderr || err.message).trim());
+}

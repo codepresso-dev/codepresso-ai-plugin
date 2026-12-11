@@ -155,6 +155,18 @@ configure Notion/sprint workflow integration, and write config files.
    **10.5 Flip the master switch**
    - Update `~/.codepresso/config.json` to set `inbox.enabled: true`.
    - Emit `✅ Inbox scan enabled. Run /codepresso:scan-inbox to try it now, or wait for tomorrow morning.`
+
+11. **Automatic PR follow-up review** (optional)
+   - Explain in one or two lines: when I am a reviewer on an open, non-draft PR and already commented, and the author pushes new commits, Claude reviews the whole PR again (new commits checked against the rest of the PR), verifies its review a second time, and posts one plain-Korean review comment (꼭 고쳐야 할 곳 / 확인이 필요한 곳). It never approves or requests changes.
+   - Ask using AskUserQuestion: "Enable automatic PR follow-up review?" (default: No). If no, skip this step.
+   - Ask using AskUserQuestion: "Review mode?"
+     - **simple (Recommended)** — one review pass + one verification pass. Cheaper and faster.
+     - **workflow** — multi-agent Workflow (parallel reviewers + per-finding verification). More thorough, uses noticeably more tokens. Choosing this is the user's opt-in for the Workflow tool in this skill.
+   - Ask work hours (default Mon–Fri 09:00–19:00, local time) and polling interval (default 10 minutes). Mention: a review starts only after the newest commit is `settleMinutes` (default 10) old, so authors can finish pushing.
+   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`; keep other keys).
+   - Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" install-schedule --interval <N>`. This registers an OS scheduler task (Windows Task Scheduler / crontab) that runs every N minutes; the script itself skips outside work hours. It also sets `prReview.enabled: true`, `activeSince` (older commits never trigger) and `claudePath`.
+   - Verify with `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" status` and `... poll`, then report which PRs would be reviewed now.
+   - Tell the user: no Claude session needs to be open. To stop: `pr-review-cli.mjs uninstall-schedule`. Logs: `~/.codepresso/logs/pr-review-YYYY-MM-DD.log`.
 </Steps>
 
 <Tool_Usage>
@@ -194,5 +206,6 @@ If the team enforces MFA on AWS access, offer to configure the credential_proces
 - [ ] MCP tool permissions configured in `.claude/settings.local.json`
 - [ ] Epic PRD configuration set (if requested)
 - [ ] Google Chat daily greeting configured (if requested): gws CLI authenticated, spaceId set
+- [ ] PR follow-up review configured (if requested): mode chosen (simple/workflow), schedule installed, `status` shows `scheduled: true`
 - [ ] Inbox scan configured (if requested): Gmail authenticated, Notion due-date property verified, Chat space IDs set, `inbox.enabled: true`
 </Final_Checklist>
