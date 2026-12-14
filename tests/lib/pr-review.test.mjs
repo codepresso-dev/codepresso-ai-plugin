@@ -15,6 +15,7 @@ import {
   quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
   resolveWorkFile, compileSearchPattern, MAX_SEARCH_PATTERN,
   hasViewerComment, fileArgsProblem, HEADLESS_CLI_COMMANDS, recordFailure, failingPrs,
+  buildAuthCheckArgs, authCheckProblem,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -291,6 +292,20 @@ describe('file argument guard', () => {
     for (const r of ['acme/app/../../other/x', 'acme', '../x', 'acme/..', 'acme/app?x=1']) {
       assert.match(fileArgsProblem(r, 'a.ts'), /repo must be/, r);
     }
+  });
+});
+
+describe('install-schedule auth check', () => {
+  it('calls claude headless with the run\'s settings flags', () => {
+    assert.deepEqual(buildAuthCheckArgs(), ['-p', 'Reply with OK only.', '--setting-sources', '', '--strict-mcp-config']);
+    assert.deepEqual(buildAuthCheckArgs('sonnet').slice(-2), ['--model', 'sonnet']);
+  });
+  it('passes only on exit 0 with output, and reports why otherwise', () => {
+    assert.equal(authCheckProblem({ status: 0, stdout: 'OK\n', stderr: '' }), null);
+    assert.equal(authCheckProblem({ status: 1, stdout: 'Invalid API key · Fix external API key\n', stderr: '' }), 'Invalid API key · Fix external API key');
+    assert.equal(authCheckProblem({ status: 0, stdout: '', stderr: '' }), 'exit=0');
+    assert.equal(authCheckProblem({ error: Object.assign(new Error('spawnSync claude ETIMEDOUT'), { code: 'ETIMEDOUT' }) }), 'timed out');
+    assert.equal(authCheckProblem({ status: 1, stdout: 'x'.repeat(1000), stderr: '' }).length, 300);
   });
 });
 

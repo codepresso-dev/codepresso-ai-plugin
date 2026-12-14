@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, appendFileS
 import { join, dirname } from 'node:path';
 import { homedir, platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { loadConfig } from './lib/config.mjs';
 import {
   parsePrRef, prKey, buildMarker, extractMarkerSha, isWithinWorkHours, evaluatePr,
@@ -23,7 +23,7 @@ import {
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
   buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
-  HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs,
+  HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs, buildAuthCheckArgs, authCheckProblem,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -561,6 +561,20 @@ function resolveAgentPath(name) {
   }
 }
 
+/**
+ * One tiny `claude -p` with the auth the scheduled run will use, before anything is registered.
+ * A stale ANTHROPIC_API_KEY in the user's environment wins over the claude.ai login; every tick
+ * would then fail with "Invalid API key" and give up after maxAttempts.
+ */
+function checkClaudeAuth(bin, model) {
+  const args = buildAuthCheckArgs(model);
+  const opts = { encoding: 'utf-8', timeout: 120_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+  const res = IS_WINDOWS && /\.(cmd|bat)$/i.test(bin)
+    ? spawnSync([bin, ...args].map(quoteWindowsArg).join(' '), { ...opts, shell: true })
+    : spawnSync(bin, args, opts);
+  return authCheckProblem(res);
+}
+
 function cmdInstallSchedule(args) {
   const cfg = reviewConfig();
   const interval = Number(flag(args, '--interval') ?? cfg.intervalMinutes ?? 10);
@@ -576,6 +590,15 @@ function cmdInstallSchedule(args) {
   const pathKey = agent === 'omp' ? 'ompPath' : 'claudePath';
   const agentPath = cfg[pathKey] || resolveAgentPath(agent);
   if (!agentPath) fail(`${agent} CLI not found on PATH. Install it or set prReview.${pathKey}.`, 3);
+  if (agent === 'claude') {
+    const why = checkClaudeAuth(agentPath, cfg.model);
+    if (why) {
+      const hint = process.env.ANTHROPIC_API_KEY
+        ? 'ANTHROPIC_API_KEY is set and is used before the claude.ai login: replace it with a valid key, or remove it from the user environment.'
+        : 'Log in once with `claude`, or set a valid ANTHROPIC_API_KEY.';
+      fail(`headless claude failed the auth check, nothing was installed: ${why}\n${hint} Then run install-schedule again.`, 5);
+    }
+  }
   updateGlobalPrReview({
     enabled: true, agent, intervalMinutes: interval, reviewTimeoutMinutes: reviewTimeout, [pathKey]: agentPath,
     activeSince: cfg.activeSince || new Date().toISOString(),

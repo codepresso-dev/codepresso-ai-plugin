@@ -407,6 +407,21 @@ export function buildClaudeArgs(url, { mode = 'simple', model = null, cliPath, p
   return args;
 }
 
+/** `install-schedule`'s auth check: one tiny headless call with the run's settings flags. */
+export function buildAuthCheckArgs(model = null) {
+  const args = ['-p', 'Reply with OK only.', '--setting-sources', '', '--strict-mcp-config'];
+  if (model) args.push('--model', model);
+  return args;
+}
+
+/** Why the auth check failed (`res` = spawnSync result), or null. Output is clipped to its tail. */
+export function authCheckProblem(res) {
+  if (res.error) return res.error.code === 'ETIMEDOUT' ? 'timed out' : res.error.message;
+  if (res.status === 0 && String(res.stdout ?? '').trim()) return null;
+  const out = `${res.stderr ?? ''}\n${res.stdout ?? ''}`.trim();
+  return (out || `exit=${res.status}`).slice(-300);
+}
+
 // --- Headless OMP invocation -----------------------------------------------
 
 /**
