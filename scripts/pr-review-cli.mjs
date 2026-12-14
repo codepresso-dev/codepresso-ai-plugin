@@ -17,7 +17,7 @@ import { loadConfig } from './lib/config.mjs';
 import {
   parsePrRef, prKey, buildMarker, extractMarkerSha, isWithinWorkHours, evaluatePr,
   latestViewerActivity, commitsAfter, wantsPushes, planIncremental, shaProblem, allowsRead,
-  buildSearchQueries, SEARCH_GRAPHQL, PR_GRAPHQL, loadState, saveState, recordAttempt,
+  buildSearchQueries, SEARCH_GRAPHQL, PR_GRAPHQL, RELATED_GRAPHQL, buildRefsGraphql, extractIssueRefs, collectRelated, isBot, loadState, saveState, recordAttempt,
   recordReviewed, isLockStale, lockStaleMinutes, DEFAULT_REVIEW_TIMEOUT_MINUTES, buildClaudeArgs, quoteWindowsArg,
   buildWindowsLauncher, buildSchtasksXml, buildSchtasksArgs,
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
@@ -79,7 +79,7 @@ function gh(args, opts = {}) {
 function graphql(query, vars) {
   const args = ['api', 'graphql', '-f', `query=${query}`];
   for (const [k, v] of Object.entries(vars)) {
-    args.push(typeof v === 'number' ? '-F' : '-f', `${k}=${v}`);
+    args.push(typeof v === 'number' || typeof v === 'boolean' ? '-F' : '-f', `${k}=${v}`);
   }
   return JSON.parse(gh(args)).data;
 }
@@ -295,12 +295,27 @@ function cmdContext(args) {
       .map((c) => ({ kind: 'comment', body: clip(c.body), at: c.createdAt })),
   ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-60);
 
+  // Other people (not me, not the author, no bots): another reviewer may have settled a point already,
+  // e.g. agreed it is out of scope or that it is handled in a follow-up PR.
+  const isOther = (u) => u?.login && u.login !== viewer && u.login !== author && !isBot(u);
+  const otherComments = [
+    ...allInline.filter((c) => isOther(c.user))
+      .map((c) => ({ kind: 'inline', by: c.user.login, id: c.id, path: c.path, line: c.line ?? c.original_line, inReplyTo: c.in_reply_to_id ?? null, body: clip(c.body), at: c.created_at })),
+    // A teammate's automatic review is another model's judgement, not a person settling a point.
+    ...(pr.reviews?.nodes ?? []).filter((r) => isOther(r.author) && r.body?.trim())
+      .map((r) => ({ kind: extractMarkerSha(r.body) ? 'auto-review' : 'review', by: r.author.login, body: clip(strip(r.body)), at: r.submittedAt })),
+    ...(pr.comments?.nodes ?? []).filter((c) => isOther(c.author))
+      .map((c) => ({ kind: extractMarkerSha(c.body) ? 'auto-review' : 'comment', by: c.author.login, body: clip(strip(c.body)), at: c.createdAt })),
+  ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-60);
+
   const view = JSON.parse(gh(['pr', 'view', String(ref.number), '-R', ref.repo, '--json', 'commits,body,baseRefName,files']));
   const behind = behindBy(ref.repo, view.baseRefName, headSha);
   const commitsMeta = view.commits ?? [];
   const newOids = new Set((ev.newCommits ?? []).map((c) => c.oid));
   const newCommits = commitsMeta.filter((c) => newOids.has(c.oid))
     .map((c) => ({ oid: c.oid.slice(0, 12), message: c.messageHeadline, at: c.committedDate }));
+  const discussion = [view.body, ...previous, ...authorReplies, ...otherComments].map((c) => (typeof c === 'string' ? c : c.body));
+  const relatedItems = related(ref, pr, discussion);
 
   const context = {
     pr: { repo: ref.repo, number: ref.number, url: pr.url, title: pr.title, isDraft: pr.isDraft, headSha },
@@ -315,6 +330,8 @@ function cmdContext(args) {
     behindBy: behind,
     prDescription: clip(view.body, 20000),
     authorReplies,
+    otherComments,
+    relatedItems,
     files: {
       fullDiff: join(dir, 'full.diff'),
       incrementalDiff: incremental !== null ? join(dir, 'incremental.diff') : null,
@@ -328,6 +345,38 @@ function cmdContext(args) {
   };
   writeFileSync(join(dir, 'context.json'), JSON.stringify(context, null, 2));
   out(context);
+}
+
+/**
+ * Follow-up PRs and tickets in this repo: ones that link to this PR, PRs stacked on its branch,
+ * and `#N` the discussion names. Best-effort — the review still runs without them.
+ */
+function related(ref, pr, texts) {
+  const [owner, name] = ref.repo.split('/');
+  let crossRefs = [];
+  let stacked = [];
+  let mentioned = [];
+  try {
+    const sameRepo = pr.headRepository?.nameWithOwner?.toLowerCase() === ref.repo.toLowerCase();
+    const data = graphql(RELATED_GRAPHQL, { owner, name, number: ref.number, head: pr.headRefName ?? '', stacked: sameRepo });
+    crossRefs = (data.repository.pullRequest?.timelineItems?.nodes ?? []).map((n) => n?.source);
+    stacked = data.repository.stacked?.nodes ?? [];
+  } catch (err) {
+    log(`related lookup failed for ${prKey(ref.repo, ref.number)}: ${String(err.stderr || err.message).trim()}`);
+  }
+  const numbers = extractIssueRefs(texts, ref.repo, { exclude: ref.number });
+  if (numbers.length) {
+    let data = null;
+    try {
+      data = graphql(buildRefsGraphql(numbers), { owner, name });
+    } catch (err) {
+      // A number that is neither an issue nor a PR makes gh exit non-zero, but the others still come back.
+      try { data = JSON.parse(err.stdout).data; } catch { /* nothing usable */ }
+      if (!data) log(`mentioned lookup failed for ${prKey(ref.repo, ref.number)}: ${String(err.stderr || err.message).trim()}`);
+    }
+    mentioned = numbers.map((n) => data?.repository?.[`r${n}`]);
+  }
+  return collectRelated({ repo: ref.repo, number: ref.number, crossRefs, stacked, mentioned });
 }
 
 // --- file ------------------------------------------------------------------

@@ -255,8 +255,8 @@ const PR_FIELDS = `
   headRepository { nameWithOwner }
   author { login }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
-  reviews(last: 50) { nodes { author { login } submittedAt state body commit { oid } comments { totalCount } } }
-  comments(last: 50) { nodes { author { login } createdAt body } }
+  reviews(last: 50) { nodes { author { login __typename } submittedAt state body commit { oid } comments { totalCount } } }
+  comments(last: 50) { nodes { author { login __typename } createdAt body } }
   commits(last: 100) { nodes { commit { oid committedDate parents { totalCount } } } }`;
 
 export const SEARCH_GRAPHQL = `
@@ -278,6 +278,111 @@ export const VIEWER_TEAMS_GRAPHQL = `
 query($login: String!) {
   viewer { organizations(first: 100) { nodes { teams(first: 100, userLogins: [$login]) { nodes { combinedSlug } } } } }
 }`;
+
+// --- Related PRs / issues ----------------------------------------------------
+// A finding can already be handled elsewhere: a follow-up PR, a PR stacked on this branch,
+// or a ticket the discussion points to. Only this repo's items are used — the review is
+// posted where every reader of this PR sees it.
+
+const REF_PR_FIELDS = `number url title state isDraft createdAt body author { login }
+  repository { nameWithOwner } baseRefName files(first: 100) { nodes { path } }`;
+const REF_ISSUE_FIELDS = `number url title state createdAt body author { login } repository { nameWithOwner }`;
+const REF_SUBJECT = `__typename ... on PullRequest { ${REF_PR_FIELDS} } ... on Issue { ${REF_ISSUE_FIELDS} }`;
+
+/** PRs/issues that link to this PR, and PRs whose base is this PR's branch (`stacked` only for same-repo branches). */
+export const RELATED_GRAPHQL = `
+query($owner: String!, $name: String!, $number: Int!, $head: String!, $stacked: Boolean!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30) {
+        nodes { ... on CrossReferencedEvent { source { ${REF_SUBJECT} } } }
+      }
+    }
+    stacked: pullRequests(baseRefName: $head, first: 20, states: [OPEN, MERGED]) @include(if: $stacked) {
+      nodes { __typename ${REF_PR_FIELDS} }
+    }
+  }
+}`;
+
+/** One query for the `#N` items the discussion names (aliases `r<N>`). */
+export function buildRefsGraphql(numbers) {
+  const fields = numbers.map((n) => `r${n}: issueOrPullRequest(number: ${Number(n)}) { ${REF_SUBJECT} }`).join('\n    ');
+  return `
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    ${fields}
+  }
+}`;
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Issue/PR numbers of `repo` named in the texts: `#12`, `owner/repo#12`, or a github.com issue/pull URL.
+ * Code (fenced blocks, inline code) is skipped — `#123` there is a color or a comment, not a link —
+ * and so is `#3번`, which numbers an item.
+ */
+export function extractIssueRefs(texts, repo, { exclude = null, max = 20 } = {}) {
+  const r = escapeRe(repo);
+  const patterns = [
+    new RegExp(`(?:^|[^\\w/#&])#(\\d+)\\b(?!번)`, 'g'),
+    new RegExp(`(?:^|[^\\w/.-])${r}#(\\d+)\\b`, 'gi'),
+    new RegExp(`https://github\\.com/${r}/(?:pull|issues)/(\\d+)\\b`, 'gi'),
+  ];
+  const found = new Set();
+  for (const text of texts) {
+    const s = String(text || '').replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/`[^`\n]*`/g, ' ');
+    for (const re of patterns) {
+      for (const m of s.matchAll(re)) {
+        const n = Number(m[1]);
+        if (n > 0 && n !== exclude) found.add(n);
+      }
+    }
+  }
+  return [...found].slice(0, max);
+}
+
+const clipText = (b, max) => (String(b || '').length > max ? `${String(b).slice(0, max)}…(잘림)` : String(b || ''));
+
+/**
+ * Merge the related items into one list for context.json: same repo only, never this PR,
+ * one entry per number with every way it was found (`cross-reference` / `stacked` / `mentioned`).
+ */
+export function collectRelated({ repo, number, crossRefs = [], stacked = [], mentioned = [] }, { bodyMax = 2000 } = {}) {
+  const byNumber = new Map();
+  const add = (node, via) => {
+    if (!node?.number || node.number === number) return;
+    if (String(node.repository?.nameWithOwner || '').toLowerCase() !== repo.toLowerCase()) return;
+    const seen = byNumber.get(node.number);
+    if (seen) {
+      if (!seen.via.includes(via)) seen.via.push(via);
+      return;
+    }
+    const isPr = node.__typename === 'PullRequest';
+    byNumber.set(node.number, {
+      kind: isPr ? 'pr' : 'issue',
+      number: node.number,
+      url: node.url,
+      title: node.title,
+      state: node.state,
+      ...(isPr ? { isDraft: !!node.isDraft, baseBranch: node.baseRefName } : {}),
+      author: node.author?.login ?? null,
+      createdAt: node.createdAt,
+      via: [via],
+      body: clipText(node.body, bodyMax),
+      ...(isPr ? { files: (node.files?.nodes ?? []).map((f) => f.path) } : {}),
+    });
+  };
+  for (const n of crossRefs) add(n, 'cross-reference');
+  for (const n of stacked) add(n, 'stacked');
+  for (const n of mentioned) add(n, 'mentioned');
+  return [...byNumber.values()].sort((a, b) => a.number - b.number);
+}
+
+/** GitHub apps (CodeQL, CI bots) do not explain or defer anything, so their comments are left out. */
+export function isBot(user) {
+  return user?.type === 'Bot' || user?.__typename === 'Bot' || /\[bot\]$/.test(String(user?.login || ''));
+}
 
 /** True when any PR asks a team (not a person) for review, so team membership must be looked up. */
 export function hasTeamRequest(prs) {

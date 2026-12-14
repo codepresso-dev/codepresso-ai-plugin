@@ -222,7 +222,7 @@ export default function prReviewTools(pi: ExtensionAPI): void {
   });
 
   const verifyParams = type({
-    prompt: type.string.describe("The verifier brief: diff paths, the file command, headSha and repo, numbered findings, prDescription and authorReplies"),
+    prompt: type.string.describe("The verifier brief: diff paths, the file command, headSha and repo, numbered findings, prDescription, authorReplies, otherComments and relatedItems"),
   });
   pi.registerTool<typeof verifyParams>({
     name: "pr_review_verify",

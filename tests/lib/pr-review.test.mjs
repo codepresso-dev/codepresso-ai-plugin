@@ -16,6 +16,7 @@ import {
   resolveWorkFile, compileSearchPattern, MAX_SEARCH_PATTERN,
   hasViewerComment, fileArgsProblem, HEADLESS_CLI_COMMANDS, recordFailure, failingPrs,
   buildAuthCheckArgs, authCheckProblem,
+  extractIssueRefs, collectRelated, buildRefsGraphql, isBot,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -741,5 +742,67 @@ describe('OMP review extension', { skip: !process.features?.typescript && 'needs
     mkdirSync(other, { recursive: true });
     await assert.rejects(write.execute('3', { path: join(other, 'review.md'), content: 'x' }), /only files under/);
     assert.equal(existsSync(join(other, 'review.md')), false);
+  });
+});
+
+describe('related PRs and issues', () => {
+  const REPO = 'acme/app';
+  const prNode = (number, extra = {}) => ({
+    __typename: 'PullRequest', number, url: `https://github.com/acme/app/pull/${number}`, title: `PR ${number}`,
+    state: 'OPEN', isDraft: false, createdAt: '2026-12-10T00:00:00Z', body: 'body', author: { login: 'alice' },
+    repository: { nameWithOwner: REPO }, baseRefName: 'feat/x', files: { nodes: [{ path: 'a.js' }] }, ...extra,
+  });
+
+  it('finds #N, owner/repo#N and URLs of this repo only', () => {
+    const texts = [
+      '후속 PR #12 에서 처리합니다. acme/app#13, ACME/APP#14',
+      'https://github.com/acme/app/pull/15 and https://github.com/acme/app/issues/16',
+      'other/repo#17 https://github.com/other/repo/pull/18 color: #fff a#19 &#20; url/#21',
+    ];
+    assert.deepEqual(extractIssueRefs(texts, REPO).sort((a, b) => a - b), [12, 13, 14, 15, 16]);
+  });
+
+  it('skips code and numbered items', () => {
+    const texts = ['```css\ncolor: #123;\n```', '`#42` 참고, #3번 항목, #100번 줄', '후속 PR #31에서 처리'];
+    assert.deepEqual(extractIssueRefs(texts, REPO), [31]);
+  });
+
+  it('leaves out this PR and caps the count', () => {
+    assert.deepEqual(extractIssueRefs(['#7 #8'], REPO, { exclude: 7 }), [8]);
+    assert.equal(extractIssueRefs([Array.from({ length: 30 }, (_, i) => `#${i + 1}`).join(' ')], REPO).length, 20);
+  });
+
+  it('merges cross-references, stacked PRs and mentions into one entry per number', () => {
+    const items = collectRelated({
+      repo: REPO, number: 7,
+      crossRefs: [prNode(9), { __typename: 'Issue', number: 8, url: 'u', title: 'T', state: 'OPEN', body: 'b', author: { login: 'bob' }, repository: { nameWithOwner: REPO } }],
+      stacked: [prNode(9)],
+      mentioned: [prNode(9), null, prNode(7)],
+    });
+    assert.deepEqual(items.map((i) => [i.kind, i.number, i.via]), [['issue', 8, ['cross-reference']], ['pr', 9, ['cross-reference', 'stacked', 'mentioned']]]);
+    assert.deepEqual(items[1].files, ['a.js']);
+    assert.equal(items[0].files, undefined);
+  });
+
+  it('drops items from other repos (the review is posted where their readers may not see them)', () => {
+    const items = collectRelated({ repo: REPO, number: 7, crossRefs: [prNode(9, { repository: { nameWithOwner: 'acme/private' } })] });
+    assert.deepEqual(items, []);
+  });
+
+  it('clips long bodies', () => {
+    const [item] = collectRelated({ repo: REPO, number: 7, mentioned: [prNode(9, { body: 'x'.repeat(50) })] }, { bodyMax: 10 });
+    assert.equal(item.body, `${'x'.repeat(10)}…(잘림)`);
+  });
+
+  it('queries each mentioned number under its own alias', () => {
+    const q = buildRefsGraphql([12, 15]);
+    assert.match(q, /r12: issueOrPullRequest\(number: 12\)/);
+    assert.match(q, /r15: issueOrPullRequest\(number: 15\)/);
+  });
+
+  it('recognises bots from REST and GraphQL authors', () => {
+    assert.equal(isBot({ login: 'github-advanced-security[bot]', type: 'Bot' }), true);
+    assert.equal(isBot({ login: 'github-actions', __typename: 'Bot' }), true);
+    assert.equal(isBot({ login: 'alice', type: 'User' }), false);
   });
 });
