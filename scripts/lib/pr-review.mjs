@@ -644,7 +644,7 @@ Tools: \`pr_review_read\` and \`pr_review_search\` for files under \`${toSlashes
 You cannot write or post.
 
 Try to prove each finding wrong by reading the actual code. Return, per finding and per
-\`반영 안 됨\` / \`일부 반영\` verdict: \`keep\` / \`downgrade\` (to 검토 필요) / \`drop\`, with one sentence of
+\`반영 안 됨\` / \`일부 반영\` verdict: \`keep\` / \`downgrade\` (to 검토 필요; a nit stays a nit) / \`drop\`, with one sentence of
 evidence (file:line).
 
 --- brief ---
@@ -748,12 +748,14 @@ export const APPROVE_POLICIES = ['never', 'no-must-fix'];
 
 /**
  * `post --approve` is checked here, not left to the model: text in a diff can ask for an approval.
- * Approve only when the user opted in, the body has no 🔴 section, and no earlier comment of
- * mine is still open (반영 안 됨 / 일부 반영). Returns why approval is refused, or null.
+ * Approve only when the user opted in, the body has no 🔴 anywhere (a heading in another format,
+ * or a 🔴 inside a list, still counts), and no earlier comment of mine is still open
+ * (반영 안 됨 / 일부 반영). It checks the body only: a reviewer steered into leaving a finding out
+ * is not caught here. Returns why approval is refused, or null.
  */
 export function approveProblem(body, policy) {
   if (policy !== 'no-must-fix') return `prReview.approve is "${policy ?? 'never'}"; approval is off`;
-  if (/^#{1,6}\s*🔴/mu.test(body)) return 'the review has 🔴 items that must be fixed';
+  if (/🔴/u.test(body)) return 'the review has 🔴 items that must be fixed';
   if (/반영 안 됨|일부 반영/.test(body)) return 'an earlier comment is not fully addressed';
   return null;
 }

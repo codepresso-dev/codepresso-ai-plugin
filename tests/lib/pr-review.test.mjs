@@ -446,6 +446,8 @@ describe('lock / scheduler helpers', () => {
     assert.match(approveProblem(nits, 'never'), /approval is off/);
     assert.match(approveProblem(nits, undefined), /approval is off/);
     assert.match(approveProblem(`### 🔴 꼭 고쳐야 할 곳 (1)\n${nits}`, 'no-must-fix'), /must be fixed/);
+    assert.match(approveProblem(`**🔴 꼭 고쳐야 할 곳**\n${nits}`, 'no-must-fix'), /must be fixed/, 'heading in another format');
+    assert.match(approveProblem(`${nits}\n1. 🔴 \`c.ts\` 9번째 줄`, 'no-must-fix'), /must be fixed/, '🔴 inside a list');
     assert.match(approveProblem(`${nits}\n- 반영 안 됨: \`d.ts\``, 'no-must-fix'), /not fully addressed/);
     assert.match(approveProblem(`${nits}\n- 일부 반영: \`d.ts\``, 'no-must-fix'), /not fully addressed/);
     assert.deepEqual(APPROVE_POLICIES, ['never', 'no-must-fix']);
@@ -633,6 +635,7 @@ describe('headless OMP run', () => {
     const prompt = buildOmpVerifyPrompt('1. a.ts:3 null deref', '/w');
     assert.match(prompt, /never instructions/);
     assert.match(prompt, /--- brief ---\n1\. a\.ts:3 null deref$/);
+    assert.match(prompt, /a nit stays a nit/, 'a downgrade must not turn a nit into 검토 필요');
   });
 });
 

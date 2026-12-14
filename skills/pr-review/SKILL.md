@@ -105,6 +105,7 @@ Do it yourself, briefly. Review the **final state of the whole PR**, not the new
 
 1. **My earlier comments.** For each item in `previousComments` that asked for a change: is it
    addressed in the PR as it is now? Answer `반영됨` / `일부 반영` / `반영 안 됨`, with the file:line that shows it.
+   Earlier nits (items under `💬 참고 (nit)`) are optional: do not check them, and never list them in ✅.
 2. **The new commits against the rest of the PR.** A fix can be correct alone and still break
    something else the PR changed: a caller in another file, a test that now tests the old behaviour,
    docs/comments that describe the old code, a duplicate or conflicting path, a value another part
@@ -129,7 +130,7 @@ Do it yourself, briefly. Review the **final state of the whole PR**, not the new
    Use the description item's location as `PR 설명 — <section heading>` instead of file:line.
 
 Do not repeat something I already said that is still open: it goes in the ✅ section as `반영 안 됨`,
-not as a new 🔴/🟡 item.
+not as a new 🔴/🟡 item. An earlier nit that is still open is left out entirely (not repeated, not in ✅).
 
 For each finding write down: `file`, `line`, what is wrong, why it matters, the exact code that shows
 it, and a draft class:
@@ -190,7 +191,7 @@ check every `반영 안 됨` / `일부 반영` verdict the same way.
 
 Then apply the verdicts:
 - `drop` → remove the finding.
-- `downgrade` → move to 검토 필요.
+- `downgrade` → move to 검토 필요. A nit stays a nit (it is already the lowest class).
 - A 수정 필요 that rests on a guess (about callers, data, runtime config, other repos) → 검토 필요.
 - If you and the verifier disagree and neither can show code, keep it as 검토 필요 and say what is unknown.
 
@@ -205,7 +206,7 @@ under 8 agents:
   `authorReplies`, `otherComments` and `relatedItems` and must skip anything already resolved
   there (step 2 rules).
 - Phase **Verify**: one agent per finding, at most 4 (highest-impact first); each tries to disprove its
-  finding and returns `keep/downgrade/drop` with evidence. Unverified extra findings become 검토 필요.
+  finding and returns `keep/downgrade/drop` with evidence. Unverified extra findings become 검토 필요; nits stay nits.
 
 If the `Workflow` tool is not available in this session, fall back to steps 2–3 and add
 `(workflow 모드를 쓸 수 없어 기본 모드로 리뷰했어요)` under the title.
@@ -279,7 +280,8 @@ No findings and every earlier comment addressed:
 
 **Approve or comment.** Approve when all of these hold, otherwise post a comment:
 - `approve` is `no-must-fix`;
-- no 🔴 item survived (🟡 and 💬 items are fine);
+- no 🔴 item survived (🟡 and 💬 items are fine). `post` refuses an approval with a 🔴 anywhere in
+  the body, so use 🔴 only for that section;
 - no earlier comment is `반영 안 됨` or `일부 반영`.
 When approving, the mention line is `@<prAuthor> 님, 수정 커밋 확인하고 승인합니다. 남긴 의견은 참고 부탁드립니다!`
 (or `@<prAuthor> 님, 수정 커밋 확인하고 승인합니다!` when nothing else is listed). Post it even when
@@ -295,7 +297,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" post <pr-url> --sha <head
 title); `post` refuses a short SHA or one that is not a commit of this PR.
 Add `--approve` only when step 4 says to approve, and `--dry-run` when the user passed it. The CLI posts
 a review **comment**, or an **approval** with `--approve` (never request changes). It refuses `--approve`
-when `approve` is `never`, the body has a 🔴 section, or an earlier comment is 반영 안 됨/일부 반영 — then
+when `approve` is `never`, the body has a 🔴 anywhere, or an earlier comment is 반영 안 됨/일부 반영 — then
 post again without `--approve`. It also adds the branch-update request when the PR is behind its target branch, adds a hidden
 `<!-- codepresso:pr-review sha=... -->` marker, and records the SHA so the same commit is never reviewed twice.
 In `--auto` runs `context` and `post` only accept the PR this run was started for, and `file` only its
