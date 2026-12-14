@@ -82,7 +82,8 @@ elsewhere in the PR:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" file <owner/repo> <headSha> <path>
 ```
 `file` also reads another repo (a service this PR calls, a shared library) at a branch or SHA there.
-In `--auto` runs that works only for public repos and repos the PR author can read.
+In `--auto` runs that works only for public repos and repos the PR author can read (only public repos
+when this PR's repo is public). The path must be a plain file path: no empty, `.` or `..` parts.
 
 If `eligibleNow` is false in an interactive run, tell the user the `reason` and ask whether to review
 anyway. In `--auto` runs, stop (do not post).

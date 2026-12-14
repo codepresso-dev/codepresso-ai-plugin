@@ -14,6 +14,7 @@ import {
   headAt, pushedAt, wantsPushes, planIncremental, shaProblem, allowsRead, buildAllowedTools,
   quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
   resolveWorkFile, compileSearchPattern, MAX_SEARCH_PATTERN,
+  hasViewerComment, fileArgsProblem, HEADLESS_CLI_COMMANDS, recordFailure, failingPrs,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -123,6 +124,26 @@ describe('evaluatePr', () => {
     assert.equal(evaluatePr(notReviewer, ME, { prs: {} }, NOW, opts).reason, 'not-reviewer');
     const requestedNoComment = makePr({ reviews: { nodes: [] }, reviewRequests: { nodes: [{ requestedReviewer: { login: ME } }] } });
     assert.equal(evaluatePr(requestedNoComment, ME, { prs: {} }, NOW, opts).reason, 'no-comment');
+  });
+
+  it('does not count an approval with no body or inline comments as a comment', () => {
+    const approve = (extra = {}) => ({ author: { login: ME }, submittedAt: '2026-12-09T01:00:00Z', state: 'APPROVED', body: '', commit: { oid: 'aaa1111' }, comments: { totalCount: 0 }, ...extra });
+    const approvedOnly = makePr({ reviews: { nodes: [approve()] } });
+    assert.equal(hasViewerComment(approvedOnly, ME), false);
+    assert.equal(evaluatePr(approvedOnly, ME, { prs: {} }, NOW, opts).reason, 'no-comment');
+    // Inline-only reviews have an empty body too; they are comments.
+    const inlineOnly = makePr({ reviews: { nodes: [approve({ state: 'COMMENTED', comments: { totalCount: 2 } })] } });
+    assert.equal(hasViewerComment(inlineOnly, ME), true);
+    assert.equal(evaluatePr(inlineOnly, ME, { prs: {} }, NOW, opts).eligible, true);
+    assert.equal(hasViewerComment(makePr({ reviews: { nodes: [approve({ body: 'LGTM, one nit' })] } }), ME), true);
+  });
+
+  it('counts new commits from an approval that came after my comment', () => {
+    const pr = makePr({ reviews: { nodes: [
+      { author: { login: ME }, submittedAt: '2026-12-09T01:00:00Z', state: 'COMMENTED', body: 'please fix', commit: { oid: 'aaa1111' } },
+      { author: { login: ME }, submittedAt: '2026-12-09T03:00:00Z', state: 'APPROVED', body: '', commit: { oid: 'ccc3333' }, comments: { totalCount: 0 } },
+    ] } });
+    assert.equal(evaluatePr(pr, ME, { prs: {} }, NOW, opts).reason, 'no-new-commits');
   });
 
   it('counts a review request to a team I am on', () => {
@@ -256,6 +277,31 @@ describe('post guards', () => {
   });
 });
 
+describe('file argument guard', () => {
+  it('accepts a plain repo and file path', () => {
+    assert.equal(fileArgsProblem('acme/app', 'src/a.ts'), null);
+    assert.equal(fileArgsProblem('acme/my.app-2', '.github/workflows/ci.yml'), null);
+  });
+  it('refuses paths that climb out of the repo through the REST path', () => {
+    for (const p of ['../../../acme/secret/contents/x', 'src/../../../x', './a', 'a//b', '/a', 'a/', 'src\\..\\..\\x']) {
+      assert.match(fileArgsProblem('acme/app', p), /path must be/, p);
+    }
+  });
+  it('refuses a repo that is not owner/repo', () => {
+    for (const r of ['acme/app/../../other/x', 'acme', '../x', 'acme/..', 'acme/app?x=1']) {
+      assert.match(fileArgsProblem(r, 'a.ts'), /repo must be/, r);
+    }
+  });
+});
+
+describe('headless CLI commands', () => {
+  it('allows only context, file and post, the same set as the OMP reviewer', () => {
+    assert.deepEqual(HEADLESS_CLI_COMMANDS, ['context', 'file', 'post']);
+    assert.deepEqual(OMP_CLI_COMMANDS.reviewer, HEADLESS_CLI_COMMANDS);
+    for (const c of ['poll', 'tick', 'install-schedule', 'uninstall-schedule', 'status']) assert.equal(HEADLESS_CLI_COMMANDS.includes(c), false, c);
+  });
+});
+
 describe('state file', () => {
   let tmp;
   beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'cp-prr-')); });
@@ -273,6 +319,19 @@ describe('state file', () => {
     assert.equal(back.prs['a/b#1'].attempts.sha1, 2);
     assert.equal(back.prs['a/b#1'].reviewedSha, 'sha1');
     assert.equal(back.prs['old/x#1'], undefined);
+  });
+
+  it('lists failed attempts for status until the SHA is reviewed', () => {
+    const s = { prs: {} };
+    recordAttempt(s, 'a/b#1', 'sha1', NOW);
+    recordFailure(s, 'a/b#1', 'sha1', 'gh pr diff failed: HTTP 406', NOW);
+    assert.deepEqual(failingPrs(s, 2), [{ pr: 'a/b#1', sha: 'sha1', attempts: 1, gaveUp: false, reason: 'gh pr diff failed: HTTP 406', at: NOW.toISOString() }]);
+    recordAttempt(s, 'a/b#1', 'sha1', NOW);
+    assert.equal(failingPrs(s, 2)[0].gaveUp, true);
+    assert.equal(recordFailure({ prs: {} }, 'a/b#2', 's', 'x'.repeat(1000), NOW).prs['a/b#2'].lastFailure.reason.length, 500);
+    recordReviewed(s, 'a/b#1', 'sha1', NOW);
+    assert.deepEqual(failingPrs(s, 2), []);
+    assert.equal(s.prs['a/b#1'].lastFailure, undefined);
   });
 });
 

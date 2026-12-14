@@ -452,7 +452,7 @@ https://github.com/code-presso/global-main-frontend/tree/experiment/design-syste
 - **시간 제한** — PR 하나의 리뷰는 기본 10분이 지나면 멈추고 다음 실행 때 다시 시도합니다. 설정 때 바꿀 수 있습니다(`reviewTimeoutMinutes`, 1–60분).
 - **켜기** — `/codepresso:setup`의 "Automatic PR follow-up review" 단계. OS 스케줄러(Windows 작업 스케줄러 / crontab)에 등록되므로 **Claude 세션을 열어 둘 필요가 없습니다**.
 - **수동 실행** — `/codepresso:pr-review <PR URL>` (또는 URL 없이 실행하면 대상 PR 전부). 세션 안에서만 돌리고 싶다면 `/loop 10m /codepresso:pr-review`.
-- **관리** — `node scripts/pr-review-cli.mjs status | poll | uninstall-schedule`, 로그는 `~/.codepresso/logs/pr-review-YYYY-MM-DD.log`.
+- **관리** — `node scripts/pr-review-cli.mjs status | poll | uninstall-schedule`, 로그는 `~/.codepresso/logs/pr-review-YYYY-MM-DD.log`. 리뷰가 게시되지 않은 PR은 `status`의 `failing`에 이유와 함께 나온다(`gaveUp: true`면 더 시도하지 않음).
 
 ## 🔒 보안 진단 (security-audit)
 

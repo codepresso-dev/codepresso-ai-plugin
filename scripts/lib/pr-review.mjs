@@ -88,9 +88,9 @@ export function isWithinWorkHours(now, workHours) {
 }
 
 /**
- * The viewer's latest comment-like activity on a PR: a submitted review
- * (inline comments ride on a review) or a conversation comment.
- * Returns { at, commitOid } or null when the viewer never commented.
+ * The viewer's latest activity on a PR: a submitted review (inline comments ride on a review,
+ * an approval counts too) or a conversation comment. New commits are counted from here.
+ * Returns { at, commitOid } or null when the viewer never reviewed or commented.
  */
 export function latestViewerActivity(pr, viewer) {
   const items = [];
@@ -105,6 +105,17 @@ export function latestViewerActivity(pr, viewer) {
   if (items.length === 0) return null;
   items.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   return items[items.length - 1];
+}
+
+/**
+ * True when the viewer left a comment: a conversation comment, or a submitted review with a body or
+ * inline comments. An approval with neither is activity (it anchors new commits) but not a comment,
+ * so a reviewer who only approved gets no follow-up reviews.
+ */
+export function hasViewerComment(pr, viewer) {
+  const commentedReview = (pr.reviews?.nodes ?? []).some((r) => r?.author?.login === viewer
+    && r.submittedAt && r.state !== 'PENDING' && (r.body?.trim() || r.comments?.totalCount !== 0));
+  return commentedReview || (pr.comments?.nodes ?? []).some((c) => c?.author?.login === viewer);
 }
 
 /** True when the viewer already posted an automatic review for `sha` (marker in any of their bodies). */
@@ -197,7 +208,7 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
   if (!requested && !reviewed) return skip('not-reviewer');
 
   const activity = latestViewerActivity(pr, viewer);
-  if (!activity) return skip('no-comment');
+  if (!activity || !hasViewerComment(pr, viewer)) return skip('no-comment');
 
   const newCommits = commitsAfter(pr, activity, opts.pushes);
   if (newCommits.length === 0) return skip('no-new-commits');
@@ -244,7 +255,7 @@ const PR_FIELDS = `
   headRepository { nameWithOwner }
   author { login }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
-  reviews(last: 50) { nodes { author { login } submittedAt state body commit { oid } } }
+  reviews(last: 50) { nodes { author { login } submittedAt state body commit { oid } comments { totalCount } } }
   comments(last: 50) { nodes { author { login } createdAt body } }
   commits(last: 100) { nodes { commit { oid committedDate parents { totalCount } } } }`;
 
@@ -310,8 +321,28 @@ export function recordReviewed(state, key, sha, now = new Date()) {
   entry.reviewedSha = sha;
   entry.reviewedAt = now.toISOString();
   entry.updatedAt = entry.reviewedAt;
+  delete entry.lastFailure;
   state.prs[key] = entry;
   return state;
+}
+
+/** Why the last attempt on `sha` posted nothing, so `status` can show it (the log alone is easy to miss). */
+export function recordFailure(state, key, sha, reason, now = new Date()) {
+  const entry = state.prs[key] ?? { attempts: {} };
+  entry.lastFailure = { sha, reason: String(reason).slice(0, 500), at: now.toISOString() };
+  entry.updatedAt = entry.lastFailure.at;
+  state.prs[key] = entry;
+  return state;
+}
+
+/** PRs whose last attempt failed and that are not reviewed since, for `status`. `gaveUp`: no more retries. */
+export function failingPrs(state, maxAttempts = 2) {
+  return Object.entries(state.prs ?? {})
+    .filter(([, v]) => v.lastFailure && v.reviewedSha !== v.lastFailure.sha)
+    .map(([pr, v]) => {
+      const attempts = v.attempts?.[v.lastFailure.sha] ?? 0;
+      return { pr, sha: v.lastFailure.sha, attempts, gaveUp: attempts >= maxAttempts, reason: v.lastFailure.reason, at: v.lastFailure.at };
+    });
 }
 
 // --- Lock -----------------------------------------------------------------
@@ -390,9 +421,15 @@ export const OMP_TOOLS = {
   verifier: ['pr_review_cli', 'pr_review_read', 'pr_review_search'],
 };
 
+/**
+ * The only CLI commands a headless run may call (both agents). `Bash(node "<cli>" *)` would also
+ * allow `poll` (other PRs' titles and URLs, private repos too) and `install-schedule`/`uninstall-schedule`.
+ */
+export const HEADLESS_CLI_COMMANDS = ['context', 'file', 'post'];
+
 /** `pr_review_cli` commands per role. The verifier only reads code; it never fetches or posts. */
 export const OMP_CLI_COMMANDS = {
-  reviewer: ['context', 'file', 'post'],
+  reviewer: [...HEADLESS_CLI_COMMANDS],
   verifier: ['file'],
 };
 
@@ -503,6 +540,19 @@ export function quoteWindowsArg(a) {
   const s = String(a);
   if (s !== '' && !/[\s"&|<>^()*%!]/.test(s)) return s;
   return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+/**
+ * Why `file <repo> <ref> <path>` is refused, or null. Both go into a REST path, and GitHub resolves
+ * `..` there: `contents/../../../<org>/<private repo>/contents/x` reads another repo around guardFileRepo.
+ */
+export function fileArgsProblem(repo, path) {
+  const r = String(repo);
+  if (!/^[\w.-]+\/[\w.-]+$/.test(r) || r.split('/').some((s) => s === '.' || s === '..')) return `repo must be owner/repo, got ${repo}`;
+  if (String(path).split(/[/\\]/).some((s) => s === '' || s === '.' || s === '..')) {
+    return `path must be a repo file path without empty, "." or ".." parts, got ${path}`;
+  }
+  return null;
 }
 
 /** Why `post --sha` is refused, or null: a full SHA that is one of the PR's commits. */

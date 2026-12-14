@@ -23,6 +23,7 @@ import {
   buildCrontab, removeFromCrontab, buildTickShim, TASK_NAME, applyUpdateBranchLine,
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
   buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
+  HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -124,6 +125,8 @@ function guardTarget(repo, number) {
  * Headless `file`: the target repo, or another repo the PR author can read (a service the PR
  * calls, a shared library). Public repos are fine; for private ones GitHub only answers the
  * permission question when I have push access there, so anything it won't confirm is refused.
+ * The review is read by everyone who can read the target repo, not only the PR author: when the
+ * target is public, a private repo is refused even if the author can read it.
  */
 function guardFileRepo(repo) {
   const target = process.env[TARGET_ENV];
@@ -133,6 +136,9 @@ function guardFileRepo(repo) {
   if (!t) block(why);
   try {
     if (gh(['api', `repos/${repo}`, '--jq', '.private']).trim() === 'false') return;
+    if (gh(['api', `repos/${t.repo}`, '--jq', '.private']).trim() !== 'true') {
+      block(`${why} (${t.repo} is public, so a private repo's code would be posted publicly)`);
+    }
     const author = gh(['api', `repos/${t.repo}/pulls/${t.number}`, '--jq', '.user.login']).trim();
     const perm = gh(['api', `repos/${repo}/collaborators/${author}/permission`, '--jq', '.permission']).trim();
     if (allowsRead(perm)) return;
@@ -237,7 +243,16 @@ function cmdContext(args) {
 
   // The whole PR is what gets reviewed: a fix that looks right on its own can be wrong
   // next to the rest of the PR. Never truncated; the skill reads it per file when large.
-  const fullDiff = gh(['pr', 'diff', String(ref.number), '-R', ref.repo]);
+  let fullDiff;
+  try {
+    fullDiff = gh(['pr', 'diff', String(ref.number), '-R', ref.repo]);
+  } catch (err) {
+    // GitHub refuses very large diffs. Record why, so `status` shows it instead of a silent give-up.
+    const state = loadState(STATE_FILE);
+    recordFailure(state, prKey(ref.repo, ref.number), headSha, `gh pr diff failed: ${String(err.stderr || err.message).trim()}`);
+    saveState(STATE_FILE, state);
+    throw err;
+  }
   writeFileSync(join(dir, 'full.diff'), fullDiff);
 
   // What is new since my last review. A merge of the target branch must not show up as new code.
@@ -320,6 +335,8 @@ function cmdContext(args) {
 function cmdFile(args) {
   const [repo, ref, path] = args;
   if (!repo || !ref || !path) fail('usage: file <owner/repo> <ref> <path>', 2);
+  const badArgs = fileArgsProblem(repo, path);
+  if (badArgs) block(badArgs);
   guardFileRepo(repo);
   const safe = path.split('/').map(encodeURIComponent).join('/');
   process.stdout.write(gh(['api', `repos/${repo}/contents/${safe}?ref=${encodeURIComponent(ref)}`,
@@ -459,7 +476,7 @@ function runHeadlessReview(cand, cfg) {
         : spawn(bin, args, opts);
     } catch (err) {
       log(`${agent} spawn failed ${cand.key}: ${err.message}`);
-      resolve();
+      resolve(`spawn failed: ${err.message}`);
       return;
     }
     const keep = (s, d) => (s + d).slice(-2000);
@@ -475,7 +492,9 @@ function runHeadlessReview(cand, cfg) {
       clearTimeout(timer);
       const status = timedOut ? `timeout after ${timeoutMs / 60_000} min` : `exit=${code}`;
       log(`${agent} ${status} ${cand.key}\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}${spawnError ? `\nerror: ${spawnError.message}` : ''}`);
-      resolve();
+      // Short reason for `status` when nothing was posted; the full output stays in the log.
+      const tail = (spawnError?.message || stderr.trim() || stdout.trim()).slice(-300);
+      resolve(`${agent} ${status}${tail ? `: ${tail}` : ''}`);
     });
   });
 }
@@ -494,9 +513,18 @@ async function cmdTick() {
       const state = loadState(STATE_FILE);
       recordAttempt(state, cand.key, cand.headSha);
       saveState(STATE_FILE, state);
-      await runHeadlessReview(cand, cfg);
-      const after = loadState(STATE_FILE).prs[cand.key];
-      log(`${cand.key} @ ${cand.headSha.slice(0, 12)}: ${after?.reviewedSha === cand.headSha ? 'reviewed' : 'not posted (will retry until maxAttempts)'}`);
+      const startedAt = Date.now();
+      const outcome = await runHeadlessReview(cand, cfg);
+      const afterState = loadState(STATE_FILE);
+      const after = afterState.prs[cand.key];
+      const reviewed = after?.reviewedSha === cand.headSha;
+      // Keep a more specific reason `context` recorded during this run (e.g. a diff too large for GitHub).
+      const contextFailed = after?.lastFailure?.sha === cand.headSha && Date.parse(after.lastFailure.at) >= startedAt;
+      if (!reviewed && !contextFailed) {
+        recordFailure(afterState, cand.key, cand.headSha, outcome);
+        saveState(STATE_FILE, afterState);
+      }
+      log(`${cand.key} @ ${cand.headSha.slice(0, 12)}: ${reviewed ? 'reviewed' : 'not posted (will retry until maxAttempts)'}`);
     }
     const s = loadState(STATE_FILE);
     s.lastTickAt = now.toISOString();
@@ -610,11 +638,14 @@ function cmdStatus() {
     withinWorkHoursNow: isWithinWorkHours(new Date(), cfg.workHours),
     lastTickAt: state.lastTickAt ?? null,
     trackedPrs: Object.keys(state.prs).length,
+    failing: failingPrs(state, cfg.maxAttempts ?? 2),
     locked: existsSync(LOCK_FILE),
   });
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
+// A headless run reaches the CLI through `Bash(node "<cli>" *)`, which allows every command.
+if (process.env[TARGET_ENV] && !HEADLESS_CLI_COMMANDS.includes(cmd)) block(`${cmd} is not available in a headless review run`);
 try {
   switch (cmd) {
     case 'poll': cmdPoll(); break;
