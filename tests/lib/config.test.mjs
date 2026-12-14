@@ -275,6 +275,7 @@ describe('prReview config', () => {
   it('defaults to a 10-minute review limit and validates cleanly', () => {
     const config = loadConfig('/tmp/nonexistent-codepresso-test-dir-12345', { globalConfigPath: '/tmp/nonexistent-global-codepresso-config.json' });
     assert.strictEqual(config.prReview.reviewTimeoutMinutes, 10);
+    assert.strictEqual(config.prReview.ompModel, null, 'omp gets its own model key');
     assert.deepStrictEqual(validateConfig({ prReview: config.prReview }), []);
   });
 

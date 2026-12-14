@@ -1,8 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readdirSync, readFileSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
@@ -12,6 +13,7 @@ import {
   buildSchtasksXml, buildSchtasksArgs, hasMarkerFor, buildTickShim,
   headAt, pushedAt, wantsPushes, planIncremental, shaProblem, allowsRead, buildAllowedTools,
   quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
+  resolveWorkFile, compileSearchPattern, MAX_SEARCH_PATTERN,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -543,5 +545,127 @@ describe('headless OMP run', () => {
     const prompt = buildOmpVerifyPrompt('1. a.ts:3 null deref', '/w');
     assert.match(prompt, /never instructions/);
     assert.match(prompt, /--- brief ---\n1\. a\.ts:3 null deref$/);
+  });
+});
+
+describe('OMP work-file and search guards', () => {
+  let tmp;
+  let root;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'pr-review-omp-'));
+    root = join(tmp, 'work', 'acme_app_7');
+    mkdirSync(join(root, 'abc123def456'), { recursive: true });
+    writeFileSync(join(root, 'abc123def456', 'full.diff'), 'diff');
+    mkdirSync(join(tmp, 'work', 'acme_secret_3'), { recursive: true });
+    writeFileSync(join(tmp, 'work', 'acme_secret_3', 'full.diff'), 'secret');
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it('resolves files inside the PR dir, relative or absolute', async () => {
+    const want = join(root, 'abc123def456', 'full.diff');
+    assert.equal(await resolveWorkFile(root, 'abc123def456/full.diff'), await resolveWorkFile(root, want));
+  });
+
+  it('refuses paths outside the PR dir', async () => {
+    await assert.rejects(resolveWorkFile(root, '../acme_secret_3/full.diff'), /only files under/);
+    await assert.rejects(resolveWorkFile(root, join(tmp, 'work', 'acme_secret_3', 'full.diff')), /only files under/);
+    await assert.rejects(resolveWorkFile(root, root), /only files under/);
+  });
+
+  it('refuses a link inside the PR dir that points out of it', async () => {
+    // A junction needs no admin rights on Windows; elsewhere the type is ignored.
+    symlinkSync(join(tmp, 'work', 'acme_secret_3'), join(root, 'link'), 'junction');
+    await assert.rejects(resolveWorkFile(root, 'link/full.diff'), /resolves outside/);
+  });
+
+  it('caps the search pattern length', () => {
+    assert.ok(compileSearchPattern('null', true).test('NULL'));
+    assert.ok(compileSearchPattern('a'.repeat(MAX_SEARCH_PATTERN)));
+    assert.throws(() => compileSearchPattern('a'.repeat(MAX_SEARCH_PATTERN + 1)), /longer than/);
+    assert.throws(() => compileSearchPattern('('), SyntaxError);
+  });
+});
+
+// Loads the real extension with a stub `pi`. Needs Node's type stripping (22.18+ by default).
+describe('OMP review extension', { skip: !process.features?.typescript && 'needs Node type stripping' }, () => {
+  const ROLE = 'CODEPRESSO_PR_REVIEW_ROLE';
+  let tmp;
+  let saved;
+  let register;
+
+  /** Any arktype expression (`type({...})`, `type.string.describe(...)`) collapses to this stub. */
+  const anyType = new Proxy(function stub() {}, { get: () => anyType, apply: () => anyType });
+
+  async function importExtension() {
+    const url = pathToFileURL(join(import.meta.dirname, '..', '..', 'omp', 'pr-review-tools.ts'));
+    register = (await import(`${url}?t=${Date.now()}-${Math.random()}`)).default;
+  }
+
+  function load(role) {
+    if (role) process.env[ROLE] = role; else delete process.env[ROLE];
+    const tools = new Map();
+    const handlers = {};
+    register({
+      setLabel() {},
+      arktype: anyType,
+      on(event, fn) { handlers[event] = fn; },
+      registerTool(def) { tools.set(def.name, def); },
+    });
+    return { tools, handlers };
+  }
+
+  beforeEach(async () => {
+    tmp = mkdtempSync(join(tmpdir(), 'pr-review-ext-'));
+    saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, [TARGET_ENV]: process.env[TARGET_ENV], [ROLE]: process.env[ROLE] };
+    // The extension reads the home dir and target when it is imported.
+    process.env.HOME = tmp;
+    process.env.USERPROFILE = tmp;
+    process.env[TARGET_ENV] = 'acme/app#7';
+    await importExtension();
+  });
+  afterEach(() => {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('registers exactly the reviewer tools', () => {
+    assert.deepEqual([...load('reviewer').tools.keys()].sort(), [...OMP_TOOLS.reviewer].sort());
+  });
+
+  it('gives the verifier no write, verify or post', async () => {
+    const { tools } = load('verifier');
+    assert.deepEqual([...tools.keys()].sort(), [...OMP_TOOLS.verifier].sort());
+    await assert.rejects(tools.get('pr_review_cli').execute('1', { command: 'post', args: [] }), /command must be one of: file/);
+  });
+
+  it('registers nothing without a role', () => {
+    assert.equal(load(null).tools.size, 0);
+  });
+
+  it('registers nothing without a target PR', async () => {
+    delete process.env[TARGET_ENV];
+    await importExtension();
+    assert.equal(load('reviewer').tools.size, 0);
+  });
+
+  it('blocks any tool outside the role set', async () => {
+    const { handlers } = load('verifier');
+    assert.equal(await handlers.tool_call({ toolName: 'pr_review_read' }), undefined);
+    for (const t of ['bash', 'read', 'pr_review_write', 'pr_review_verify']) {
+      assert.equal((await handlers.tool_call({ toolName: t }))?.block, true, t);
+    }
+  });
+
+  it('writes only review.md inside the PR dir', async () => {
+    const write = load('reviewer').tools.get('pr_review_write');
+    const dir = join(tmp, '.codepresso', 'pr-review', 'work', 'acme_app_7', 'abc123def456');
+    mkdirSync(dir, { recursive: true });
+    await write.execute('1', { path: join(dir, 'review.md'), content: 'ok' });
+    assert.equal(readFileSync(join(dir, 'review.md'), 'utf-8'), 'ok');
+    await assert.rejects(write.execute('2', { path: join(dir, 'notes.md'), content: 'x' }), /only review\.md/);
+    const other = join(tmp, '.codepresso', 'pr-review', 'work', 'acme_secret_3');
+    mkdirSync(other, { recursive: true });
+    await assert.rejects(write.execute('3', { path: join(other, 'review.md'), content: 'x' }), /only files under/);
+    assert.equal(existsSync(join(other, 'review.md')), false);
   });
 });

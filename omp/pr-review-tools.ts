@@ -1,20 +1,22 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  MAX_SEARCH_PATTERN,
   OMP_CLI_COMMANDS,
   OMP_ENV,
   OMP_TOOLS,
   TARGET_ENV,
   buildOmpArgs,
   buildOmpVerifyPrompt,
-  insideDir,
+  compileSearchPattern,
   parsePrRef,
   prWorkSubdir,
   quoteWindowsArg,
+  resolveWorkFile,
 } from "../scripts/lib/pr-review.mjs";
 
 // Tools for the headless OMP PR reviewer (scripts/pr-review-cli.mjs `tick` with prReview.agent "omp").
@@ -46,15 +48,6 @@ function clip(value: string): string {
   return value.length > MAX_OUTPUT ? `${value.slice(0, MAX_OUTPUT)}\n…(truncated at ${MAX_OUTPUT} chars)` : value;
 }
 
-/** Real path inside this PR's dir, or an error: a link out of it is refused like a plain outside path. */
-async function workFile(root: string, path: string): Promise<string> {
-  const lexical = resolve(root, path);
-  if (!insideDir(root, lexical)) throw new Error(`only files under ${root} are allowed: ${path}`);
-  const real = await realpath(lexical);
-  if (!insideDir(await realpath(root), real)) throw new Error(`resolves outside ${root}: ${path}`);
-  return real;
-}
-
 /** Stop the verifier and what it started. On Windows a `.cmd` launch is cmd.exe → omp, and
  *  `child.kill()` would end only cmd.exe, leaving omp running outside tick's process tree. */
 function killTree(pid: number | undefined): void {
@@ -82,12 +75,21 @@ function runCli(command: string, args: string[], signal?: AbortSignal): Promise<
   });
 }
 
-/** A fresh `omp -p` with the verifier's read-only tools: the second pass sees only the brief. */
+/** A fresh `omp -p` with the verifier's read-only tools: the second pass sees only the brief.
+ *  The brief file is removed afterwards so one file per verification does not pile up. */
 async function runVerifier(root: string, brief: string, signal?: AbortSignal): Promise<string> {
-  const bin = process.env[OMP_ENV.omp] || "omp";
   const promptFile = join(WORK_ROOT, "prompts", `verify-${process.pid}-${Date.now()}.md`);
   await mkdir(dirname(promptFile), { recursive: true });
   await writeFile(promptFile, buildOmpVerifyPrompt(brief, root));
+  try {
+    return await spawnVerifier(root, promptFile, signal);
+  } finally {
+    await rm(promptFile, { force: true }).catch(() => { /* a leftover file must not hide the verifier's result */ });
+  }
+}
+
+function spawnVerifier(root: string, promptFile: string, signal?: AbortSignal): Promise<string> {
+  const bin = process.env[OMP_ENV.omp] || "omp";
   const args = buildOmpArgs({
     promptFile,
     extensionPath: EXTENSION_PATH,
@@ -164,7 +166,7 @@ export default function prReviewTools(pi: ExtensionAPI): void {
     loadMode: "essential",
     approval: "read",
     async execute(_id, params) {
-      const lines = (await readFile(await workFile(root, params.path), "utf-8")).split(/\r?\n/);
+      const lines = (await readFile(await resolveWorkFile(root, params.path), "utf-8")).split(/\r?\n/);
       const start = Math.max(1, Math.floor(params.offset ?? 1));
       const count = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(params.limit ?? MAX_READ_LINES)));
       const slice = lines.slice(start - 1, start - 1 + count).map((l, i) => `${start + i}\t${l}`);
@@ -176,7 +178,7 @@ export default function prReviewTools(pi: ExtensionAPI): void {
 
   const searchParams = type({
     path: type.string.describe(`File under ${root}`),
-    pattern: type.string.describe("JavaScript regular expression"),
+    pattern: type.string.describe(`JavaScript regular expression (max ${MAX_SEARCH_PATTERN} characters)`),
     "ignoreCase?": type.boolean,
   });
   pi.registerTool<typeof searchParams>({
@@ -187,8 +189,8 @@ export default function prReviewTools(pi: ExtensionAPI): void {
     loadMode: "essential",
     approval: "read",
     async execute(_id, params) {
-      const re = new RegExp(params.pattern, params.ignoreCase ? "i" : "");
-      const lines = (await readFile(await workFile(root, params.path), "utf-8")).split(/\r?\n/);
+      const re = compileSearchPattern(params.pattern, params.ignoreCase);
+      const lines = (await readFile(await resolveWorkFile(root, params.path), "utf-8")).split(/\r?\n/);
       const hits: string[] = [];
       for (let i = 0; i < lines.length && hits.length < MAX_MATCHES; i++) {
         if (re.test(lines[i])) hits.push(`${i + 1}\t${lines[i]}`);
@@ -212,7 +214,7 @@ export default function prReviewTools(pi: ExtensionAPI): void {
     approval: "write",
     async execute(_id, params) {
       if (basename(params.path) !== "review.md") throw new Error("only review.md can be written");
-      const dir = await workFile(root, dirname(resolve(root, params.path)));
+      const dir = await resolveWorkFile(root, dirname(resolve(root, params.path)));
       const target = join(dir, "review.md");
       await writeFile(target, params.content, "utf-8");
       return text(`wrote ${target}`);

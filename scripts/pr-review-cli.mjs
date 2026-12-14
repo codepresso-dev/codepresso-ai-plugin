@@ -425,8 +425,8 @@ function headlessCommand(cand, cfg, dir) {
     const bin = cfg.ompPath || 'omp';
     return {
       bin,
-      args: buildOmpArgs({ promptFile, extensionPath: OMP_EXTENSION, model: cfg.model }),
-      env: { [OMP_ENV.role]: 'reviewer', [OMP_ENV.node]: process.execPath, [OMP_ENV.omp]: bin, [OMP_ENV.model]: cfg.model ?? '' },
+      args: buildOmpArgs({ promptFile, extensionPath: OMP_EXTENSION, model: cfg.ompModel }),
+      env: { [OMP_ENV.role]: 'reviewer', [OMP_ENV.node]: process.execPath, [OMP_ENV.omp]: bin, [OMP_ENV.model]: cfg.ompModel ?? '' },
     };
   }
   return {

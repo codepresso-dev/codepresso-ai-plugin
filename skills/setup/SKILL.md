@@ -161,7 +161,7 @@ configure Notion/sprint workflow integration, and write config files.
    - Ask using AskUserQuestion: "Enable automatic PR follow-up review?" (default: No). If no, skip this step.
    - Ask using AskUserQuestion: "Which CLI runs the review?"
      - **claude (Recommended)** — Claude Code headless (`claude -p`).
-     - **omp** — oh-my-pi headless (`omp -p`). Needs `omp` on PATH (the review tools load from this plugin's `omp/pr-review-tools.ts`; no `omp plugin link` needed). Only `simple` mode; skip the next question and use `simple`.
+     - **omp** — oh-my-pi headless (`omp -p`). Needs `omp` on PATH (the review tools load from this plugin's `omp/pr-review-tools.ts`; no `omp plugin link` needed). Only `simple` mode; skip the next question and use `simple`. Tell the user: if their OMP memory is on (`memory.backend` other than `off`, off by default), parts of each review, private diffs included, may be stored in that memory. A model for the omp run goes in `prReview.ompModel`, not `model`.
    - Ask using AskUserQuestion: "Review mode?"
      - **simple (Recommended)** — one review pass + one verification pass. Cheaper and faster.
      - **workflow** — multi-agent Workflow (parallel reviewers + per-finding verification). More thorough, uses noticeably more tokens. Choosing this is the user's opt-in for the Workflow tool in this skill.

@@ -119,7 +119,8 @@ const DEFAULT_CONFIG = {
     activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
     claudePath: null,             // resolved at install-schedule time (agent 'claude')
     ompPath: null,                // resolved at install-schedule time (agent 'omp')
-    model: null,                 // optional --model for the headless run
+    model: null,                  // optional --model for the headless run (agent 'claude')
+    ompModel: null,               // optional --model for the headless run (agent 'omp'; OMP names models differently)
   },
   excludePatterns: [
     '^/',                              // All slash commands (/help, /status, /commit, etc.)

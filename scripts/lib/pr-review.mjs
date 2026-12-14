@@ -1,8 +1,10 @@
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
-import { dirname, win32, posix } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { dirname, resolve, win32, posix } from 'node:path';
 
 // Pure helpers for the automatic PR reviewer (scripts/pr-review-cli.mjs).
-// Everything here is side-effect free except the state file read/write helpers.
+// Everything here is side-effect free except the state file read/write helpers and
+// `resolveWorkFile`, which reads the disk (realpath) but never writes.
 
 export const MARKER_PREFIX = 'codepresso:pr-review';
 export const TASK_NAME = 'codepresso-pr-review';
@@ -13,12 +15,12 @@ export function prKey(repo, number) {
   return `${repo}#${number}`;
 }
 
-/** Parse a PR URL (`https://github.com/o/r/pull/12`) or `o/r#12` into { repo, number }. */
 /** One PR's work dir under the pr-review root, with forward slashes: `work/<owner>_<repo>_<n>`. */
 export function prWorkSubdir(repo, number) {
   return `work/${repo.replace('/', '_')}_${number}`;
 }
 
+/** Parse a PR URL (`https://github.com/o/r/pull/12`) or `o/r#12` into { repo, number }. */
 export function parsePrRef(ref) {
   const s = String(ref || '').trim();
   let m = s.match(/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/);
@@ -426,6 +428,29 @@ export function insideDir(root, p, isWindows = process.platform === 'win32') {
   const path = isWindows ? win32 : posix;
   const rel = path.relative(path.resolve(root), path.resolve(root, String(p)));
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Real path of `p` (absolute, or relative to `root`) when it is inside `root`; throws otherwise.
+ * A link that points out of `root` is refused like a plain outside path. Used by the OMP review tools.
+ */
+export async function resolveWorkFile(root, p) {
+  const lexical = resolve(root, String(p));
+  if (!insideDir(root, lexical)) throw new Error(`only files under ${root} are allowed: ${p}`);
+  const real = await realpath(lexical);
+  if (!insideDir(await realpath(root), real)) throw new Error(`resolves outside ${root}: ${p}`);
+  return real;
+}
+
+/** Longest `pr_review_search` pattern. The model writes it while reading PR text, and a long
+ *  pathological regex could stall the run until its time limit. */
+export const MAX_SEARCH_PATTERN = 200;
+
+/** The `pr_review_search` regex, or throws when the pattern is too long or invalid. */
+export function compileSearchPattern(pattern, ignoreCase = false) {
+  const s = String(pattern);
+  if (s.length > MAX_SEARCH_PATTERN) throw new Error(`pattern is longer than ${MAX_SEARCH_PATTERN} characters`);
+  return new RegExp(s, ignoreCase ? 'i' : '');
 }
 
 function stripFrontmatter(md) {
