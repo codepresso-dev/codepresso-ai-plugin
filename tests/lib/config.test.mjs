@@ -276,6 +276,8 @@ describe('prReview config', () => {
     const config = loadConfig('/tmp/nonexistent-codepresso-test-dir-12345', { globalConfigPath: '/tmp/nonexistent-global-codepresso-config.json' });
     assert.strictEqual(config.prReview.reviewTimeoutMinutes, 10);
     assert.strictEqual(config.prReview.ompModel, null, 'omp gets its own model key');
+    assert.strictEqual(config.prReview.approve, 'never', 'approval is opt-in');
+    assert.strictEqual(config.prReview.criteria, null);
     assert.deepStrictEqual(validateConfig({ prReview: config.prReview }), []);
   });
 
@@ -291,6 +293,8 @@ describe('prReview config', () => {
     assert.match(bad({ mode: 'fast' }).join(), /prReview.mode/);
     assert.match(bad({ agent: 'codex' }).join(), /prReview.agent/);
     assert.match(bad({ agent: 'omp', mode: 'workflow' }).join(), /needs Claude Code/);
+    assert.match(bad({ approve: 'always' }).join(), /prReview.approve/);
+    assert.match(bad({ criteria: ['docs'] }).join(), /prReview.criteria should be a string/);
     assert.match(bad({ workHours: { days: [7] } }).join(), /workHours.days/);
     assert.match(bad({ workHours: { start: '9am' } }).join(), /workHours.start/);
   });
@@ -298,5 +302,6 @@ describe('prReview config', () => {
   it('accepts the edges of each range', () => {
     assert.deepStrictEqual(validateConfig({ prReview: { intervalMinutes: 1, settleMinutes: 0, maxPerRun: 1, maxAttempts: 1, reviewTimeoutMinutes: 60 } }), []);
     assert.deepStrictEqual(validateConfig({ prReview: { agent: 'omp', mode: 'simple' } }), []);
+    assert.deepStrictEqual(validateConfig({ prReview: { approve: 'no-must-fix', criteria: '주석·docs가 코드와 다르면 수정 필요' } }), []);
   });
 });

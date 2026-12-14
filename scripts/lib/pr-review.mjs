@@ -738,9 +738,24 @@ export function allowsRead(permission) {
   return ['admin', 'maintain', 'write', 'triage', 'read'].includes(permission);
 }
 
-/** REST payload for a COMMENT review pinned to the reviewed SHA (not whatever the head is at post time). */
-export function buildReviewPayload(sha, body) {
-  return { commit_id: sha, event: 'COMMENT', body };
+/** REST payload for a review pinned to the reviewed SHA (not whatever the head is at post time). */
+export function buildReviewPayload(sha, body, event = 'COMMENT') {
+  return { commit_id: sha, event, body };
+}
+
+/** `prReview.approve` values: never approve, or approve when nothing must be fixed. */
+export const APPROVE_POLICIES = ['never', 'no-must-fix'];
+
+/**
+ * `post --approve` is checked here, not left to the model: text in a diff can ask for an approval.
+ * Approve only when the user opted in, the body has no 🔴 section, and no earlier comment of
+ * mine is still open (반영 안 됨 / 일부 반영). Returns why approval is refused, or null.
+ */
+export function approveProblem(body, policy) {
+  if (policy !== 'no-must-fix') return `prReview.approve is "${policy ?? 'never'}"; approval is off`;
+  if (/^#{1,6}\s*🔴/mu.test(body)) return 'the review has 🔴 items that must be fixed';
+  if (/반영 안 됨|일부 반영/.test(body)) return 'an earlier comment is not fully addressed';
+  return null;
 }
 
 // --- OS scheduler ----------------------------------------------------------

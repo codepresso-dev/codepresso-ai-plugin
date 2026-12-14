@@ -5,7 +5,7 @@
 //   poll                         Which PRs need a review now (JSON, no LLM)
 //   context <pr>                 Incremental diff + my previous comments → files (JSON)
 //   file <owner/repo> <ref> <path>  Print one file at a ref (for surrounding code)
-//   post <pr> --sha <sha> --body-file <f> [--dry-run] | --no-comment   Post review comment + mark reviewed
+//   post <pr> --sha <sha> --body-file <f> [--approve] [--dry-run] | --no-comment   Post review (comment or approval) + mark reviewed
 //   tick                         Scheduler entry: work-hours guard → poll → headless claude/omp per PR
 //   install-schedule [--agent claude|omp] [--interval N] [--review-timeout N] / uninstall-schedule / status
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, appendFileSync } from 'node:fs';
@@ -24,6 +24,7 @@ import {
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
   buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
   HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs, buildAuthCheckArgs, authCheckProblem,
+  approveProblem,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -342,6 +343,8 @@ function cmdContext(args) {
     note: incrementalNote,
     mode: cfg.mode ?? 'simple',
     postWhenClean: cfg.postWhenClean !== false,
+    criteria: cfg.criteria ?? null,
+    approve: cfg.approve ?? 'never',
   };
   writeFileSync(join(dir, 'context.json'), JSON.stringify(context, null, 2));
   out(context);
@@ -398,7 +401,7 @@ function cmdPost(args) {
   const ref = parsePrRef(args[0]);
   const sha = flag(args, '--sha');
   const bodyFile = flag(args, '--body-file');
-  if (!ref || !sha) fail('usage: post <pr> --sha <headSha> (--body-file <file> [--dry-run] | --no-comment)', 2);
+  if (!ref || !sha) fail('usage: post <pr> --sha <headSha> (--body-file <file> [--approve] [--dry-run] | --no-comment)', 2);
   guardTarget(ref.repo, ref.number);
   const key = prKey(ref.repo, ref.number);
 
@@ -425,30 +428,39 @@ function cmdPost(args) {
   if (process.env[TARGET_ENV] && !insideDir(ownDir, bodyFile)) block(`--body-file outside ${ownDir}: ${bodyFile}`);
   const body = readFileSync(bodyFile, 'utf-8').trim();
   if (!body) fail('review body is empty', 2);
+  // Approval is opt-in (prReview.approve) and re-checked against the body, whatever the reviewer asked for.
+  const approve = args.includes('--approve');
+  if (approve) {
+    const why = approveProblem(body, reviewConfig().approve);
+    if (why) block(`--approve refused: ${why}`);
+  }
 
   // The comment must open by tagging the PR author; add a polite request when the model left it out.
   const author = view.author?.login;
+  const opening = approve
+    ? '수정 커밋 확인하고 승인합니다. 남긴 의견은 참고 부탁드립니다!'
+    : '수정 커밋 리뷰 코멘트 남겨 드립니다. 확인 부탁드립니다!';
   let tagged = author && !body.startsWith(`@${author}`)
-    ? `@${author} 님, 수정 커밋 리뷰 코멘트 남겨 드립니다. 확인 부탁드립니다!\n\n${body}`
+    ? `@${author} 님, ${opening}\n\n${body}`
     : body;
   // The branch-update request is owned here, with the count at post time: the target branch may have moved.
   tagged = applyUpdateBranchLine(tagged, view.baseRefName, behindBy(ref.repo, view.baseRefName, sha));
   const final = `${tagged}\n\n${buildMarker(sha)}\n`;
   if (args.includes('--dry-run')) {
-    out({ posted: false, dryRun: true, body: final });
+    out({ posted: false, dryRun: true, event: approve ? 'APPROVE' : 'COMMENT', body: final });
     return;
   }
   // REST with commit_id, not `gh pr review`: that pins the review to the head at post time, so a
   // commit pushed while the review ran would count as reviewed and the next tick would skip it.
   const tmp = `${bodyFile}.final.json`;
-  writeFileSync(tmp, JSON.stringify(buildReviewPayload(sha, final)));
+  writeFileSync(tmp, JSON.stringify(buildReviewPayload(sha, final, approve ? 'APPROVE' : 'COMMENT')));
   gh(['api', '-X', 'POST', `repos/${ref.repo}/pulls/${ref.number}/reviews`, '--input', tmp]);
 
   const state = loadState(STATE_FILE);
   recordReviewed(state, key, sha);
   saveState(STATE_FILE, state);
-  log(`posted ${key} @ ${sha.slice(0, 12)}`);
-  out({ posted: true, pr: key, sha });
+  log(`posted ${key} @ ${sha.slice(0, 12)}${approve ? ' (approved)' : ''}`);
+  out({ posted: true, approved: approve, pr: key, sha });
 }
 
 // --- tick (scheduler entry) ------------------------------------------------

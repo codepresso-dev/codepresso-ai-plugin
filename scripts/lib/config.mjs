@@ -115,6 +115,8 @@ const DEFAULT_CONFIG = {
     maxAttempts: 2,               // failed runs per head SHA before giving up
     reviewTimeoutMinutes: 10,     // one PR's whole headless review is stopped after this (chosen at setup)
     postWhenClean: true,          // post a short "all addressed, nothing new" note when no findings survive
+    criteria: null,               // the reviewer's own rules (free text, chosen at setup): what must be fixed, what is only a nit
+    approve: 'never',             // 'never' | 'no-must-fix' — approve when no 🔴 item and no earlier comment is still open
     repos: [],                    // optional allowlist of "owner/repo"; empty = every repo
     activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
     claudePath: null,             // resolved at install-schedule time (agent 'claude')
@@ -394,6 +396,12 @@ export function validateConfig(config) {
     }
     if (pr.agent && !['claude', 'omp'].includes(pr.agent)) {
       warnings.push(`prReview.agent "${pr.agent}" is not valid. Use: claude, omp`);
+    }
+    if (pr.approve && !['never', 'no-must-fix'].includes(pr.approve)) {
+      warnings.push(`prReview.approve "${pr.approve}" is not valid. Use: never, no-must-fix`);
+    }
+    if (pr.criteria !== null && typeof pr.criteria !== 'undefined' && typeof pr.criteria !== 'string') {
+      warnings.push(`prReview.criteria should be a string, got ${typeof pr.criteria}`);
     }
     if (pr.agent === 'omp' && pr.mode === 'workflow') {
       warnings.push('prReview.mode "workflow" needs Claude Code; with agent "omp" the review runs as simple');

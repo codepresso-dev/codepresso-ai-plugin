@@ -9,7 +9,7 @@ import {
   parsePrRef, buildMarker, extractMarkerSha, isWithinWorkHours, latestViewerActivity,
   commitsAfter, evaluatePr, loadState, saveState, recordAttempt, recordReviewed,
   isLockStale, buildClaudeArgs, buildUpdateBranchLine, insertAfterMention, buildCrontab, removeFromCrontab, buildWindowsLauncher, TASK_NAME,
-  hasTeamRequest, pickAgentPath, buildReviewPayload, applyUpdateBranchLine, targetViolation, TARGET_ENV,
+  hasTeamRequest, pickAgentPath, buildReviewPayload, approveProblem, APPROVE_POLICIES, applyUpdateBranchLine, targetViolation, TARGET_ENV,
   buildSchtasksXml, buildSchtasksArgs, hasMarkerFor, buildTickShim,
   headAt, pushedAt, wantsPushes, planIncremental, shaProblem, allowsRead, buildAllowedTools,
   quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
@@ -436,6 +436,19 @@ describe('lock / scheduler helpers', () => {
   });
   it('pins the posted review to the reviewed SHA', () => {
     assert.deepEqual(buildReviewPayload('ccc3333', 'body'), { commit_id: 'ccc3333', event: 'COMMENT', body: 'body' });
+    assert.equal(buildReviewPayload('ccc3333', 'body', 'APPROVE').event, 'APPROVE');
+  });
+
+  it('approves only when opted in and nothing must be fixed', () => {
+    const nits = '## 🤖 자동 코드 리뷰\n\n### 💬 참고 (nit) (1)\n1. `a.ts` 3번째 줄\n\n### ✅ 지난 코멘트 반영 확인\n- 반영됨: `b.ts`';
+    assert.equal(approveProblem(nits, 'no-must-fix'), null);
+    assert.equal(approveProblem(`${nits}\n\n### 🟡 확인이 필요한 곳 (1)`, 'no-must-fix'), null);
+    assert.match(approveProblem(nits, 'never'), /approval is off/);
+    assert.match(approveProblem(nits, undefined), /approval is off/);
+    assert.match(approveProblem(`### 🔴 꼭 고쳐야 할 곳 (1)\n${nits}`, 'no-must-fix'), /must be fixed/);
+    assert.match(approveProblem(`${nits}\n- 반영 안 됨: \`d.ts\``, 'no-must-fix'), /not fully addressed/);
+    assert.match(approveProblem(`${nits}\n- 일부 반영: \`d.ts\``, 'no-must-fix'), /not fully addressed/);
+    assert.deepEqual(APPROVE_POLICIES, ['never', 'no-must-fix']);
   });
 
   it('builds a hidden-window Windows launcher', () => {

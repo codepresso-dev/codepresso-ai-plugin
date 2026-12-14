@@ -157,7 +157,7 @@ configure Notion/sprint workflow integration, and write config files.
    - Emit `✅ Inbox scan enabled. Run /codepresso:scan-inbox to try it now, or wait for tomorrow morning.`
 
 11. **Automatic PR follow-up review** (optional)
-   - Explain in one or two lines: when I am a reviewer on an open, non-draft PR and already commented, and the author pushes new commits, Claude reviews the whole PR again (new commits checked against the rest of the PR), verifies its review a second time, and posts one plain-Korean review comment (꼭 고쳐야 할 곳 / 확인이 필요한 곳). It never approves or requests changes.
+   - Explain in one or two lines: when I am a reviewer on an open, non-draft PR and already commented, and the author pushes new commits, Claude reviews the whole PR again (new commits checked against the rest of the PR), verifies its review a second time, and posts one plain-Korean review comment (꼭 고쳐야 할 곳 / 확인이 필요한 곳). It never requests changes, and approves only if the user opts in below.
    - Ask using AskUserQuestion: "Enable automatic PR follow-up review?" (default: No). If no, skip this step.
    - Ask using AskUserQuestion: "Which CLI runs the review?"
      - **claude (Recommended)** — Claude Code headless (`claude -p`).
@@ -167,7 +167,11 @@ configure Notion/sprint workflow integration, and write config files.
      - **workflow** — multi-agent Workflow (parallel reviewers + per-finding verification). More thorough, uses noticeably more tokens. Choosing this is the user's opt-in for the Workflow tool in this skill.
    - Ask work hours (default Mon–Fri 09:00–19:00, local time) and polling interval (default 10 minutes). Mention: a review starts only after the newest commit has been pushed `settleMinutes` (default 10) ago, so authors can finish pushing.
    - Ask using AskUserQuestion: "Time limit for one PR's review?" — **10 minutes (Recommended)** / 5 minutes / 20 minutes (Other: any whole number 1–60). The headless run is stopped at the limit and retried on a later tick (up to `maxAttempts`). `workflow` mode runs more agents and takes longer than `simple`, so suggest a longer limit there.
-   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`, `reviewTimeoutMinutes`; keep other keys).
+   - **My review criteria.** Ask in plain text (not AskUserQuestion — the answer is free text): "리뷰할 때 본인 기준이 있나요? 무엇은 꼭 고쳐 달라고 하고, 무엇은 nit(참고)로만 남길지 적어 주세요. 없으면 '없음'." Example to show: `주석이나 docs(README 등)가 실제 코드와 다르면 꼭 고쳐야 할 곳으로 남긴다. 그 밖의 이름·표현·더 간단한 작성 방식 같은 nit도 참고로 남긴다.` Save the answer as-is to `prReview.criteria` (`null` for 없음). Each teammate sets their own; it lives only in their `~/.codepresso/config.json`.
+   - Ask using AskUserQuestion: "When the review finds nothing that must be fixed, approve the PR?"
+     - **No, comment only (Recommended)** — `prReview.approve: "never"`. Same as before: every review is a comment.
+     - **Yes, approve** — `prReview.approve: "no-must-fix"`. Approves (with the 🟡/nit items in the approval body) when no 🔴 item is left and every earlier comment is addressed; otherwise comments. `post` re-checks this, so a PR cannot talk the reviewer into an approval.
+   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`, `reviewTimeoutMinutes`, `criteria`, `approve`; keep other keys).
    - Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" install-schedule --agent <claude|omp> --interval <N> --review-timeout <M>`. This registers an OS scheduler task (Windows Task Scheduler / crontab) that runs every N minutes; the script itself skips outside work hours. It also sets `prReview.enabled: true`, `agent`, `activeSince` (older commits never trigger) and `claudePath` or `ompPath`.
      - With `--agent claude` it first makes one tiny `claude -p` call with the scheduled run's auth. Exit code 5 (`failed the auth check, nothing was installed`) usually means an `ANTHROPIC_API_KEY` in the user environment is invalid or expired; it is used before the claude.ai login. Show the error and ask using AskUserQuestion: replace the key with a valid one, or remove it from the user environment (Windows: System Properties → Environment Variables; elsewhere: the shell profile) to use the claude.ai login. The user changes it themselves; then open a new terminal (the scheduler and new shells read the updated environment) and run `install-schedule` again.
    - Verify with `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" status` and `... poll`, then report which PRs would be reviewed now.
@@ -211,6 +215,6 @@ If the team enforces MFA on AWS access, offer to configure the credential_proces
 - [ ] MCP tool permissions configured in `.claude/settings.local.json`
 - [ ] Epic PRD configuration set (if requested)
 - [ ] Google Chat daily greeting configured (if requested): gws CLI authenticated, spaceId set
-- [ ] PR follow-up review configured (if requested): mode chosen (simple/workflow), schedule installed, `status` shows `scheduled: true`
+- [ ] PR follow-up review configured (if requested): mode chosen (simple/workflow), own criteria and approve policy saved, schedule installed, `status` shows `scheduled: true`
 - [ ] Inbox scan configured (if requested): Gmail authenticated, Notion due-date property verified, Chat space IDs set, `inbox.enabled: true`
 </Final_Checklist>
