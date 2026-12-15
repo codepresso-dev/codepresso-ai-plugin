@@ -24,7 +24,7 @@ import {
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
   buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
   HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs, buildAuthCheckArgs, authCheckProblem,
-  approveProblem,
+  approveProblem, localDate,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -320,6 +320,7 @@ function cmdContext(args) {
 
   const context = {
     pr: { repo: ref.repo, number: ref.number, url: pr.url, title: pr.title, isDraft: pr.isDraft, headSha },
+    today: localDate(),
     viewer,
     eligibleNow: ev.eligible,
     reason: ev.reason,

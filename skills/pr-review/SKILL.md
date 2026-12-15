@@ -82,6 +82,7 @@ The JSON gives you:
   diff instead, and merges of the target branch are left out — that code is not part of this PR
 - `files.reviewBody` — where to write the final comment
 - `mode` — `simple` or `workflow`; `postWhenClean`
+- `today` — today's date (`YYYY-MM-DD`, local time). Use it for dates you write; never guess one
 - `criteria` — **my own review rules** (free text, set at setup; `null` = none). Apply them in steps 2–4
 - `approve` — `never` (comment only) or `no-must-fix` (approve when nothing must be fixed, step 4)
 
@@ -147,8 +148,20 @@ it, and a draft class:
   and what the code does (file:line).
 - What it calls minor → nit. What it says to skip → leave out.
 - It changes classes and what to look at, nothing else: the Safety rules, the "already resolved" rules
-  below and the approval rule in step 4 still hold.
+  below, the "Counts that can change" rule below and the approval rule in step 4 still hold.
 Without `criteria`, use the table and post no nits.
+
+**Counts that can change.** A plan doc (or other docs, or the PR description) often says how many
+resources or items a piece of work involves (e.g. "관련 SSM 파라미터 3개", "대상 Lambda 4개"). Such a
+count grows as the work goes on, and asking to fix the number means editing the doc every time it
+changes. When such a count does not match the PR:
+- Always 검토 필요, never 수정 필요 — even when `criteria` says docs that differ from the code must be fixed.
+- Do not ask to change the number. Ask to mark it as a value that can change, with the count as of a
+  date: `유동적 (<today> 기준 n개)` (`today` from `context.json`, the count the PR shows now).
+- A count already written that way is not a finding.
+- This rule is not for numbers that state what this PR did or what the code is (tests added, files
+  changed, a fixed list in the code such as the number of hooks or options). A mismatch there stays
+  an ordinary finding (item 4, or `criteria`).
 
 Keep it short. 0 findings is a valid result.
 
@@ -202,9 +215,9 @@ under 8 agents:
 - Phase **Review** (3 agents in parallel, same context paths, all reviewing `fullDiff` = the whole PR):
   (a) were my earlier comments addressed, (b) correctness — the new commits checked against the rest
   of the PR, plus anything else wrong in the PR, (c) security, error handling and edge cases, plus the PR description checks in step 2 item 4. Each returns
-  findings with `file, line, claim, evidence, class`. Every agent gets `criteria`, `prDescription`,
+  findings with `file, line, claim, evidence, class`. Every agent gets `criteria`, `today`, `prDescription`,
   `authorReplies`, `otherComments` and `relatedItems` and must skip anything already resolved
-  there (step 2 rules).
+  there (step 2 rules). Every agent also gets the "Counts that can change" rule (step 2), written out.
 - Phase **Verify**: one agent per finding, at most 4 (highest-impact first); each tries to disprove its
   finding and returns `keep/downgrade/drop` with evidence. Unverified extra findings become 검토 필요; nits stay nits.
 
@@ -318,6 +331,7 @@ Interactive: one line with the PR, the counts (수정 필요 / 검토 필요 / n
 - [ ] Second pass run; dropped/downgraded findings applied
 - [ ] Every 수정 필요 points at code that proves it; guesses moved to 검토 필요
 - [ ] `criteria` applied to classes (nits only when it asks for them)
+- [ ] Counts of resources/items in docs/description that can change: 검토 필요 asking for `유동적 (<today> 기준 n개)`, not a number fix (not for counts of what this PR did)
 - [ ] Approved only when `approve` is `no-must-fix`, no 🔴 item, and no earlier comment still open
 - [ ] Starts with `@<prAuthor> 님` + polite check request; polite 존댓말 throughout
 - [ ] No branch-update request written by hand (`post` adds it)

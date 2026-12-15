@@ -88,6 +88,15 @@ export function isWithinWorkHours(now, workHours) {
 }
 
 /**
+ * Today's date as YYYY-MM-DD in local time (not UTC — before 09:00 KST, UTC is still yesterday).
+ * The review writes it into `유동적 (YYYY-MM-DD 기준 n개)`.
+ */
+export function localDate(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+/**
  * The viewer's latest activity on a PR: a submitted review (inline comments ride on a review,
  * an approval counts too) or a conversation comment. New commits are counted from here.
  * Returns { at, commitOid } or null when the viewer never reviewed or commented.

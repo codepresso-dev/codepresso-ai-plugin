@@ -15,7 +15,7 @@ import {
   quoteWindowsArg, lockStaleMinutes, buildOmpArgs, buildOmpPrompt, buildOmpVerifyPrompt, insideDir, OMP_TOOLS, OMP_CLI_COMMANDS, prWorkSubdir,
   resolveWorkFile, compileSearchPattern, MAX_SEARCH_PATTERN,
   hasViewerComment, fileArgsProblem, HEADLESS_CLI_COMMANDS, recordFailure, failingPrs,
-  buildAuthCheckArgs, authCheckProblem,
+  buildAuthCheckArgs, authCheckProblem, localDate,
   extractIssueRefs, collectRelated, buildRefsGraphql, isBot,
 } from '../../scripts/lib/pr-review.mjs';
 
@@ -70,6 +70,15 @@ describe('isWithinWorkHours', () => {
   });
   it('rejects weekends', () => {
     assert.equal(isWithinWorkHours(new Date(2026, 11, 12, 10, 0), wh), false); // Saturday
+  });
+});
+
+describe('localDate', () => {
+  it('formats the local date, zero-padded', () => {
+    assert.equal(localDate(new Date(2026, 0, 5, 10, 0)), '2026-01-05');
+  });
+  it('uses local time, not UTC', () => {
+    assert.equal(localDate(new Date(2026, 11, 15, 0, 30)), '2026-12-15');
   });
 });
 
