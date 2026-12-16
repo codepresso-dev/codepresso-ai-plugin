@@ -213,6 +213,27 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
     const r = n?.requestedReviewer;
     return r?.login === viewer || (r?.combinedSlug && (opts.viewerTeams ?? []).includes(r.combinedSlug));
   });
+
+  // stage → opt release PRs are approved without a review, and never get a follow-up review.
+  if (opts.releaseApprove === true && isReleasePr(pr)) {
+    if (!requested) return skip('release-not-requested');
+    if (approvedAt(pr, viewer, pr.headRefOid)) return skip('release-approved');
+    return {
+      eligible: true,
+      action: 'approve',
+      reason: 'release-pr',
+      key,
+      repo,
+      number: pr.number,
+      url: pr.url,
+      title: pr.title,
+      headSha: pr.headRefOid,
+      headRefName: pr.headRefName,
+      baseRefName: pr.baseRefName,
+    };
+  }
+  if (opts.followUpReview === false) return skip('follow-up-off');
+
   const reviewed = (pr.reviews?.nodes ?? []).some((r) => r?.author?.login === viewer);
   if (!requested && !reviewed) return skip('not-reviewer');
 
@@ -239,6 +260,7 @@ export function evaluatePr(pr, viewer, state, now, opts = {}) {
 
   return {
     eligible: true,
+    action: 'review',
     reason: 'new-commits-after-comment',
     key,
     repo,
@@ -259,7 +281,7 @@ export function buildSearchQueries() {
 }
 
 const PR_FIELDS = `
-  number url title isDraft state headRefOid headRefName
+  number url title isDraft state headRefOid headRefName baseRefName
   repository { nameWithOwner }
   headRepository { nameWithOwner }
   author { login }
@@ -767,6 +789,38 @@ export function approveProblem(body, policy) {
   if (/🔴/u.test(body)) return 'the review has 🔴 items that must be fixed';
   if (/반영 안 됨|일부 반영/.test(body)) return 'an earlier comment is not fully addressed';
   return null;
+}
+
+// --- Release PR approval ---------------------------------------------------
+// A PR from the stage branch to the production (opt) branch only promotes code that was already
+// reviewed on its way to stage, so a reviewer may choose (`prReview.releaseApprove`) to approve it
+// without another review. Teams name these branches differently (stage may be `release`, opt may be `main`).
+
+/** Branch pairs that count as stage → opt: common stage branch names → common production branch names. */
+export const RELEASE_BRANCHES = [
+  { head: ['stage', 'release', 'release/*'], base: ['main', 'master', 'opt', 'prod', 'production'] },
+];
+
+/** Exact branch name, or a `*` wildcard (`release/*`). */
+export function branchMatches(name, patterns) {
+  if (!name) return false;
+  return [patterns].flat().filter(Boolean).some((p) => (p.includes('*')
+    ? new RegExp(`^${p.split('*').map(escapeRe).join('.*')}$`).test(name)
+    : p === name));
+}
+
+export function isReleasePr(pr, rules = RELEASE_BRANCHES) {
+  return rules.some((r) => branchMatches(pr.headRefName, r.head) && branchMatches(pr.baseRefName, r.base));
+}
+
+/** True when my approval already sits on `sha` (a new push needs a new approval). */
+export function approvedAt(pr, viewer, sha) {
+  return (pr.reviews?.nodes ?? []).some((r) => r?.author?.login === viewer && r.state === 'APPROVED' && r.commit?.oid === sha);
+}
+
+/** Approval body: no author tag (the approval already notifies), just what was approved and why without a review. */
+export function buildReleaseApproveBody(headRefName, baseRefName) {
+  return `\`${headRefName}\` → \`${baseRefName}\` 배포 PR이라 리뷰 없이 자동 승인합니다.`;
 }
 
 // --- OS scheduler ----------------------------------------------------------

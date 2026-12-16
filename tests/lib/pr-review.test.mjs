@@ -17,6 +17,7 @@ import {
   hasViewerComment, fileArgsProblem, HEADLESS_CLI_COMMANDS, recordFailure, failingPrs,
   buildAuthCheckArgs, authCheckProblem, localDate,
   extractIssueRefs, collectRelated, buildRefsGraphql, isBot,
+  isReleasePr, branchMatches, approvedAt, buildReleaseApproveBody,
 } from '../../scripts/lib/pr-review.mjs';
 
 const ME = 'me';
@@ -208,6 +209,59 @@ describe('evaluatePr', () => {
 
   it('honours the repo allowlist', () => {
     assert.equal(evaluatePr(makePr(), ME, { prs: {} }, NOW, { ...opts, repos: ['acme/other'] }).reason, 'repo-not-allowed');
+  });
+});
+
+describe('release PR approval (stage → opt)', () => {
+  const opts = { settleMinutes: 10, maxAttempts: 2, releaseApprove: true };
+  const requestMe = { reviewRequests: { nodes: [{ requestedReviewer: { login: ME } }] } };
+  const release = (o = {}) => makePr({ headRefName: 'stage', baseRefName: 'main', reviews: { nodes: [] }, ...requestMe, ...o });
+
+  it('matches common stage → production branch names', () => {
+    assert.equal(isReleasePr({ headRefName: 'stage', baseRefName: 'opt' }), true);
+    assert.equal(isReleasePr({ headRefName: 'release', baseRefName: 'main' }), true);
+    assert.equal(isReleasePr({ headRefName: 'release/2.64.0', baseRefName: 'master' }), true);
+    assert.equal(isReleasePr({ headRefName: 'feature/x', baseRefName: 'main' }), false);
+    assert.equal(isReleasePr({ headRefName: 'stage', baseRefName: 'develop' }), false);
+    assert.equal(branchMatches('release-notes', 'release/*'), false);
+    assert.equal(branchMatches(undefined, 'stage'), false);
+  });
+
+  it('approves without a review when I am asked to review', () => {
+    const r = evaluatePr(release(), ME, { prs: {} }, NOW, opts);
+    assert.equal(r.eligible, true);
+    assert.equal(r.action, 'approve');
+    assert.equal(r.headSha, 'ccc3333');
+    assert.equal(r.baseRefName, 'main');
+  });
+
+  it('counts a team request when I am on that team', () => {
+    const pr = release({ reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: 'acme/backend' } }] } });
+    assert.equal(evaluatePr(pr, ME, { prs: {} }, NOW, { ...opts, viewerTeams: ['acme/backend'] }).action, 'approve');
+  });
+
+  it('skips when not asked, or already approved at the head', () => {
+    assert.equal(evaluatePr(release({ reviewRequests: { nodes: [] } }), ME, { prs: {} }, NOW, opts).reason, 'release-not-requested');
+    const approved = release({ reviews: { nodes: [{ author: { login: ME }, state: 'APPROVED', submittedAt: '2026-12-09T02:10:00Z', body: '', commit: { oid: 'ccc3333' } }] } });
+    assert.equal(approvedAt(approved, ME, 'ccc3333'), true);
+    assert.equal(evaluatePr(approved, ME, { prs: {} }, NOW, opts).reason, 'release-approved');
+    const stale = release({ reviews: { nodes: [{ author: { login: ME }, state: 'APPROVED', submittedAt: '2026-12-09T01:10:00Z', body: '', commit: { oid: 'bbb2222' } }] } });
+    assert.equal(evaluatePr(stale, ME, { prs: {} }, NOW, opts).action, 'approve', 'a new push needs a new approval');
+  });
+
+  it('never follow-up reviews a release PR when on; reviews it as before when off', () => {
+    const commented = makePr({ headRefName: 'stage', baseRefName: 'main' });
+    assert.equal(evaluatePr(commented, ME, { prs: {} }, NOW, opts).reason, 'release-not-requested');
+    assert.equal(evaluatePr(commented, ME, { prs: {} }, NOW, { ...opts, releaseApprove: false }).action, 'review');
+    assert.equal(evaluatePr(release(), ME, { prs: {} }, NOW, { settleMinutes: 10 }).reason, 'no-comment', 'off by default');
+  });
+
+  it('skips follow-up reviews when only release approval is on', () => {
+    assert.equal(evaluatePr(makePr(), ME, { prs: {} }, NOW, { ...opts, followUpReview: false }).reason, 'follow-up-off');
+  });
+
+  it('approval body names the branches', () => {
+    assert.equal(buildReleaseApproveBody('stage', 'main'), '`stage` → `main` 배포 PR이라 리뷰 없이 자동 승인합니다.');
   });
 });
 

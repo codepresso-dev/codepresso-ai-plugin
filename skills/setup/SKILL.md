@@ -158,7 +158,11 @@ configure Notion/sprint workflow integration, and write config files.
 
 11. **Automatic PR follow-up review** (optional)
    - Explain in one or two lines: when I am a reviewer on an open, non-draft PR and already commented, and the author pushes new commits, Claude reviews the whole PR again (new commits checked against the rest of the PR), verifies its review a second time, and posts one plain-Korean review comment (꼭 고쳐야 할 곳 / 확인이 필요한 곳). It never requests changes, and approves only if the user opts in below.
-   - Ask using AskUserQuestion: "Enable automatic PR follow-up review?" (default: No). If no, skip this step.
+   - Ask using AskUserQuestion: "Enable automatic PR follow-up review?" (default: No).
+   - Ask using AskUserQuestion: "stage → opt(운영) 배포 PR에 리뷰어로 지정되면, 리뷰 없이 바로 승인할까요?"
+     - **OFF (Recommended)** — `prReview.releaseApprove: false`. Release PRs are handled like any other PR.
+     - **ON** — `prReview.releaseApprove: true`. When I am asked to review (directly or through my team) a PR whose head is a stage branch (`stage`, `release`, `release/*`) and whose base is a production branch (`main`, `master`, `opt`, `prod`, `production`), the scheduler approves its head right away, with no review run. A new push after my approval is approved again only when I am asked to review again. Such PRs never get a follow-up review.
+   - If both answers are no/OFF, skip the rest of this step. If only ON was chosen, skip the CLI, mode, time limit, criteria and approve questions below: set `prReview.followUpReview: false` and run `install-schedule --agent claude` (no auth check runs when `followUpReview` is false); still ask work hours and the polling interval, since approvals happen only on ticks within work hours.
    - Ask using AskUserQuestion: "Which CLI runs the review?"
      - **claude (Recommended)** — Claude Code headless (`claude -p`).
      - **omp** — oh-my-pi headless (`omp -p`). Needs `omp` on PATH (the review tools load from this plugin's `omp/pr-review-tools.ts`; no `omp plugin link` needed). Only `simple` mode; skip the next question and use `simple`. Tell the user: if their OMP memory is on (`memory.backend` other than `off`, off by default), parts of each review, private diffs included, may be stored in that memory. A model for the omp run goes in `prReview.ompModel`, not `model`.
@@ -171,7 +175,7 @@ configure Notion/sprint workflow integration, and write config files.
    - Ask using AskUserQuestion: "When the review finds nothing that must be fixed, approve the PR?"
      - **No, comment only (Recommended)** — `prReview.approve: "never"`. Same as before: every review is a comment.
      - **Yes, approve** — `prReview.approve: "no-must-fix"`. Approves (with the 🟡/nit items in the approval body) when no 🔴 item is left and every earlier comment is addressed; otherwise comments. `post` refuses an approval whose body has a 🔴 or an earlier comment marked 반영 안 됨/일부 반영. It checks the body only, so it cannot catch a review that text in the PR steered into leaving a finding out — tell the user this when they choose it.
-   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`, `reviewTimeoutMinutes`, `criteria`, `approve`; keep other keys).
+   - Write `prReview` to `~/.codepresso/config.json` (`mode`, `workHours`, `intervalMinutes`, `reviewTimeoutMinutes`, `criteria`, `approve`, `followUpReview`, `releaseApprove`; keep other keys).
    - Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" install-schedule --agent <claude|omp> --interval <N> --review-timeout <M>`. This registers an OS scheduler task (Windows Task Scheduler / crontab) that runs every N minutes; the script itself skips outside work hours. It also sets `prReview.enabled: true`, `agent`, `activeSince` (older commits never trigger) and `claudePath` or `ompPath`.
      - With `--agent claude` it first makes one tiny `claude -p` call with the scheduled run's auth. Exit code 5 (`failed the auth check, nothing was installed`) usually means an `ANTHROPIC_API_KEY` in the user environment is invalid or expired; it is used before the claude.ai login. Show the error and ask using AskUserQuestion: replace the key with a valid one, or remove it from the user environment (Windows: System Properties → Environment Variables; elsewhere: the shell profile) to use the claude.ai login. The user changes it themselves; then open a new terminal (the scheduler and new shells read the updated environment) and run `install-schedule` again.
    - Verify with `node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-review-cli.mjs" status` and `... poll`, then report which PRs would be reviewed now.
@@ -215,6 +219,6 @@ If the team enforces MFA on AWS access, offer to configure the credential_proces
 - [ ] MCP tool permissions configured in `.claude/settings.local.json`
 - [ ] Epic PRD configuration set (if requested)
 - [ ] Google Chat daily greeting configured (if requested): gws CLI authenticated, spaceId set
-- [ ] PR follow-up review configured (if requested): mode chosen (simple/workflow), own criteria and approve policy saved, schedule installed, `status` shows `scheduled: true`
+- [ ] PR follow-up review configured (if requested): mode chosen (simple/workflow), own criteria and approve policy saved, release approval (stage → opt) ON/OFF saved, schedule installed, `status` shows `scheduled: true`
 - [ ] Inbox scan configured (if requested): Gmail authenticated, Notion due-date property verified, Chat space IDs set, `inbox.enabled: true`
 </Final_Checklist>

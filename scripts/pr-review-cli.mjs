@@ -24,7 +24,7 @@ import {
   VIEWER_TEAMS_GRAPHQL, hasTeamRequest, pickAgentPath, buildReviewPayload, TARGET_ENV, targetViolation,
   buildOmpArgs, buildOmpPrompt, OMP_ENV, insideDir, prWorkSubdir,
   HEADLESS_CLI_COMMANDS, fileArgsProblem, recordFailure, failingPrs, buildAuthCheckArgs, authCheckProblem,
-  approveProblem, localDate,
+  approveProblem, localDate, buildReleaseApproveBody,
 } from './lib/pr-review.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -466,6 +466,22 @@ function cmdPost(args) {
 
 // --- tick (scheduler entry) ------------------------------------------------
 
+/**
+ * stage → opt PR (`prReview.releaseApprove`): approve the head without a review. Pinned to the
+ * evaluated SHA like a review. A failure is only logged; the next tick sees no approval and tries again.
+ */
+function approveReleasePr(cand) {
+  const tmp = join(prDir(cand.repo, cand.number), 'release-approve.json');
+  try {
+    mkdirSync(dirname(tmp), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(buildReviewPayload(cand.headSha, buildReleaseApproveBody(cand.headRefName, cand.baseRefName), 'APPROVE')));
+    gh(['api', '-X', 'POST', `repos/${cand.repo}/pulls/${cand.number}/reviews`, '--input', tmp]);
+    log(`approved ${cand.key} @ ${cand.headSha.slice(0, 12)} (${cand.headRefName} → ${cand.baseRefName}, no review)`);
+  } catch (err) {
+    log(`${cand.key} @ ${cand.headSha.slice(0, 12)}: release approval failed: ${err.message}`);
+  }
+}
+
 /** Create-only write, so two ticks starting together cannot both take the lock. */
 function acquireLock(now, staleMinutes) {
   mkdirSync(HOME_DIR, { recursive: true });
@@ -569,8 +585,11 @@ async function cmdTick() {
   if (!acquireLock(now, lockStaleMinutes(cfg))) { log('tick skipped: previous run still active'); return; }
   try {
     const { results } = pollCandidates(cfg, now);
-    const eligible = results.filter((r) => r.eligible).slice(0, cfg.maxPerRun ?? 3);
-    log(`tick: ${results.length} PRs checked, ${eligible.length} to review`);
+    // Approvals are one API call each, so they do not use up maxPerRun.
+    const approvals = results.filter((r) => r.eligible && r.action === 'approve');
+    const eligible = results.filter((r) => r.eligible && r.action === 'review').slice(0, cfg.maxPerRun ?? 3);
+    log(`tick: ${results.length} PRs checked, ${approvals.length} to approve, ${eligible.length} to review`);
+    for (const cand of approvals) approveReleasePr(cand);
     for (const cand of eligible) {
       const state = loadState(STATE_FILE);
       recordAttempt(state, cand.key, cand.headSha);
@@ -652,7 +671,8 @@ function cmdInstallSchedule(args) {
   const pathKey = agent === 'omp' ? 'ompPath' : 'claudePath';
   const agentPath = cfg[pathKey] || resolveAgentPath(agent);
   if (!agentPath) fail(`${agent} CLI not found on PATH. Install it or set prReview.${pathKey}.`, 3);
-  if (agent === 'claude') {
+  // Release approval alone never runs claude, so only a follow-up review needs the auth check.
+  if (agent === 'claude' && cfg.followUpReview !== false) {
     const why = checkClaudeAuth(agentPath, cfg.model);
     if (why) {
       const hint = process.env.ANTHROPIC_API_KEY

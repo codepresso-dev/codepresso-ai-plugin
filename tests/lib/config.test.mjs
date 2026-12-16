@@ -278,6 +278,8 @@ describe('prReview config', () => {
     assert.strictEqual(config.prReview.ompModel, null, 'omp gets its own model key');
     assert.strictEqual(config.prReview.approve, 'never', 'approval is opt-in');
     assert.strictEqual(config.prReview.criteria, null);
+    assert.strictEqual(config.prReview.followUpReview, true);
+    assert.strictEqual(config.prReview.releaseApprove, false, 'release approval is opt-in');
     assert.deepStrictEqual(validateConfig({ prReview: config.prReview }), []);
   });
 
@@ -295,6 +297,8 @@ describe('prReview config', () => {
     assert.match(bad({ agent: 'omp', mode: 'workflow' }).join(), /needs Claude Code/);
     assert.match(bad({ approve: 'always' }).join(), /prReview.approve/);
     assert.match(bad({ criteria: ['docs'] }).join(), /prReview.criteria should be a string/);
+    assert.match(bad({ releaseApprove: 'on' }).join(), /prReview.releaseApprove should be boolean/);
+    assert.match(bad({ followUpReview: 'yes' }).join(), /prReview.followUpReview should be boolean/);
     assert.match(bad({ workHours: { days: [7] } }).join(), /workHours.days/);
     assert.match(bad({ workHours: { start: '9am' } }).join(), /workHours.start/);
   });

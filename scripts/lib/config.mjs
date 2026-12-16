@@ -117,6 +117,8 @@ const DEFAULT_CONFIG = {
     postWhenClean: true,          // post a short "all addressed, nothing new" note when no findings survive
     criteria: null,               // the reviewer's own rules (free text, chosen at setup): what must be fixed, what is only a nit
     approve: 'never',             // 'never' | 'no-must-fix' — approve when no 🔴 item and no earlier comment is still open
+    followUpReview: true,         // review PRs I commented on after new commits (chosen at setup)
+    releaseApprove: false,        // ON/OFF (chosen at setup): approve stage → opt PRs I am asked to review, without a review
     repos: [],                    // optional allowlist of "owner/repo"; empty = every repo
     activeSince: null,            // ISO time set at install-schedule; commits older than this never trigger a review
     claudePath: null,             // resolved at install-schedule time (agent 'claude')
@@ -399,6 +401,11 @@ export function validateConfig(config) {
     }
     if (pr.approve && !['never', 'no-must-fix'].includes(pr.approve)) {
       warnings.push(`prReview.approve "${pr.approve}" is not valid. Use: never, no-must-fix`);
+    }
+    for (const key of ['followUpReview', 'releaseApprove']) {
+      if (typeof pr[key] !== 'undefined' && typeof pr[key] !== 'boolean') {
+        warnings.push(`prReview.${key} should be boolean, got ${typeof pr[key]}`);
+      }
     }
     if (pr.criteria !== null && typeof pr.criteria !== 'undefined' && typeof pr.criteria !== 'string') {
       warnings.push(`prReview.criteria should be a string, got ${typeof pr.criteria}`);
